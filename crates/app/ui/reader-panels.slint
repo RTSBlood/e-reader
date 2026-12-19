@@ -34,6 +34,8 @@ export global PanelsUi {
     // Text the search field starts with (set by the command-line checks).
     in property <string> search-text;
     in property <bool> searching;
+    // A search was asked for since the panel opened.
+    in property <bool> searched;
     in property <int> result-count;
     in property <bool> password-wrong;
     in property <int> page-count;
@@ -175,7 +177,8 @@ component SearchPanel inherits SidePanel {
         }
     }
     Text {
-        text: PanelsUi.searching ? @tr("Searching… {} results", PanelsUi.result-count)
+        text: !PanelsUi.searched ? ""
+            : PanelsUi.searching ? @tr("Searching… {} results", PanelsUi.result-count)
             : @tr("{n} result" | "{n} results" % PanelsUi.result-count);
         font-size: Theme.text-xs;
         color: Theme.text-secondary;

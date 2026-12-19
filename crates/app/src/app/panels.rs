@@ -306,6 +306,9 @@ impl App {
             };
             self.worker.cancel_interactive();
             self.reader.borrow_mut().clear_highlights();
+            if let Some(window) = self.window() {
+                window.global::<PanelsUi>().set_searched(false);
+            }
         }
         self.set_panel(Panel::None);
     }
@@ -368,6 +371,7 @@ impl App {
             ui.set_results(ModelRc::new(VecModel::<SearchRow>::default()));
             ui.set_result_count(0);
             ui.set_searching(!query.trim().is_empty());
+            ui.set_searched(!query.trim().is_empty());
         }
         if !query.trim().is_empty() {
             self.worker.submit(
