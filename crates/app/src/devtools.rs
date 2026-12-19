@@ -16,6 +16,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Writing the demonstration documents takes longer, mostly in debug builds.
+const SEED_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Default)]
 pub struct Options {
@@ -45,6 +47,9 @@ pub struct Options {
     pub seed_demo: bool,
     /// Adds a folder to the library, as the file browser would.
     pub add_folder: Option<PathBuf>,
+    /// A key pressed before the snapshot: a character or `escape`, with an
+    /// optional `ctrl+` prefix.
+    pub key: Option<String>,
 }
 
 impl Options {
@@ -108,6 +113,7 @@ impl Options {
                 "--scroll-test" => options.scroll_test = Some(value.parse()?),
                 "--add-folder" => options.add_folder = Some(PathBuf::from(value)),
                 "--search" => options.search = Some(value),
+                "--key" => options.key = Some(value.to_lowercase()),
                 "--panel" => {
                     options.panel = Some(match value.as_str() {
                         "toc" => crate::Panel::Contents,
@@ -208,8 +214,14 @@ pub fn install(app: &Rc<App>, options: &Options) -> Result<()> {
             overlay: options.overlay,
             panel: options.panel,
             search: options.search.clone(),
+            key: options.key.clone(),
         };
-        snapshot_when_ready(app, path.clone(), setup);
+        let timeout = if options.seed_demo {
+            SEED_TIMEOUT
+        } else {
+            SNAPSHOT_TIMEOUT
+        };
+        snapshot_when_ready(app, path.clone(), setup, timeout);
     }
     Ok(())
 }
@@ -223,6 +235,7 @@ struct ReaderSetup {
     overlay: bool,
     panel: Option<crate::Panel>,
     search: Option<String>,
+    key: Option<String>,
 }
 
 /// Applies `setup` once the reader shows the document; returns whether done.
@@ -395,8 +408,9 @@ fn scroll_test(app: &Rc<App>, duration: Duration) {
     });
 }
 
-fn snapshot_when_ready(app: &Rc<App>, path: PathBuf, setup: ReaderSetup) {
+fn snapshot_when_ready(app: &Rc<App>, path: PathBuf, setup: ReaderSetup, timeout: Duration) {
     let start = Instant::now();
+    let mut pending_key = setup.key.clone();
     let mut pending_setup = Some(setup);
     let mut settled_polls = 0;
     let weak = Rc::downgrade(app);
@@ -412,18 +426,25 @@ fn snapshot_when_ready(app: &Rc<App>, path: PathBuf, setup: ReaderSetup) {
             if let Some(setup) = &pending_setup {
                 if apply_setup(&app, setup) {
                     pending_setup = None;
-                } else if start.elapsed() < SNAPSHOT_TIMEOUT {
+                } else if start.elapsed() < timeout {
                     return;
                 }
             }
             let elapsed = start.elapsed();
+            if elapsed >= min_wait
+                && let Some(key) = pending_key.take()
+            {
+                press_key(&app, &key);
+                settled_polls = 0;
+                return;
+            }
             // Events may still be on their way: wait for two quiet polls in a row.
             settled_polls = if app.is_settled() {
                 settled_polls + 1
             } else {
                 0
             };
-            if elapsed < min_wait || (settled_polls < 2 && elapsed < SNAPSHOT_TIMEOUT) {
+            if elapsed < min_wait || (settled_polls < 2 && elapsed < timeout) {
                 return;
             }
             keep.stop();
@@ -433,6 +454,33 @@ fn snapshot_when_ready(app: &Rc<App>, path: PathBuf, setup: ReaderSetup) {
             let _ = slint::quit_event_loop();
         },
     );
+}
+
+/// Sends a key press to the window, as the keyboard would.
+fn press_key(app: &App, spec: &str) {
+    use slint::platform::{Key, WindowEvent};
+    let Some(window) = app.window() else { return };
+    let window = window.window();
+    let (ctrl, key) = match spec.strip_prefix("ctrl+") {
+        Some(key) => (true, key),
+        None => (false, spec),
+    };
+    let text: slint::SharedString = match key {
+        "escape" => Key::Escape.into(),
+        other => other.into(),
+    };
+    if ctrl {
+        window.dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Control.into(),
+        });
+    }
+    window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    window.dispatch_event(WindowEvent::KeyReleased { text });
+    if ctrl {
+        window.dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Control.into(),
+        });
+    }
 }
 
 fn save_snapshot(app: &App, path: &std::path::Path) -> Result<()> {

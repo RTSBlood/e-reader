@@ -31,6 +31,8 @@ export global PanelsUi {
     in property <[OutlineRow]> outline;
     in property <[BookmarkRow]> bookmarks;
     in property <[SearchRow]> results;
+    // Text the search field starts with (set by the command-line checks).
+    in property <string> search-text;
     in property <bool> searching;
     in property <int> result-count;
     in property <bool> password-wrong;
@@ -167,6 +169,7 @@ component SearchPanel inherits SidePanel {
         padding-bottom: Theme.space-s;
         field := TextField {
             placeholder: @tr("Search in the document");
+            text: PanelsUi.search-text;
             accepted(text) => { PanelsUi.search(text); }
             init => { self.start-editing(); }
         }

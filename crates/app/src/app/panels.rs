@@ -343,6 +343,11 @@ impl App {
     /// Starts a search, for the command-line checks.
     #[cfg(feature = "devtools")]
     pub fn run_search(self: &Rc<Self>, query: String) {
+        if let Some(window) = self.window() {
+            window
+                .global::<PanelsUi>()
+                .set_search_text(query.as_str().into());
+        }
         self.search(query);
     }
 
