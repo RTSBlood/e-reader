@@ -9,7 +9,6 @@ use jni::objects::{JObject, JObjectArray, JString, JValue};
 use jni::{Env, JavaVM, jni_sig, jni_str};
 use slint::android::AndroidApp;
 use slint::android::android_activity::WindowManagerFlags;
-use std::io::Read;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -366,45 +365,85 @@ pub fn opened_with(imports: PathBuf) -> Option<PathBuf> {
         if descriptor.is_null() {
             return Ok(None);
         }
+        // The name is a nicety: without it the file gets a generated one.
+        let name = display_name(env, &resolver, &uri).unwrap_or_else(|_| {
+            env.exception_clear();
+            None
+        });
         let fd = env
             .call_method(&descriptor, jni_str!("detachFd"), jni_sig!("()I"), &[])?
             .i()?;
-        Ok(copy_import(fd, &mime, &imports))
+        Ok(copy_import(fd, name.as_deref(), &mime, &imports))
     })
     .flatten()
 }
 
+/// The name of the file behind `uri`, as its content provider shows it.
+fn display_name(env: &mut Env, resolver: &JObject, uri: &JObject) -> JniResult<Option<String>> {
+    let null = JObject::null();
+    let cursor = env
+        .call_method(
+            resolver,
+            jni_str!("query"),
+            jni_sig!(
+                "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;"
+            ),
+            &[
+                JValue::Object(uri),
+                JValue::Object(&null),
+                JValue::Object(&null),
+                JValue::Object(&null),
+                JValue::Object(&null),
+            ],
+        )?
+        .l()?;
+    if cursor.is_null() {
+        return Ok(None);
+    }
+    let mut name = None;
+    if env
+        .call_method(&cursor, jni_str!("moveToFirst"), jni_sig!("()Z"), &[])?
+        .z()?
+    {
+        let column = env.new_string("_display_name")?;
+        let index = env
+            .call_method(
+                &cursor,
+                jni_str!("getColumnIndex"),
+                jni_sig!("(Ljava/lang/String;)I"),
+                &[JValue::Object(&column)],
+            )?
+            .i()?;
+        if index >= 0 {
+            let value = env
+                .call_method(
+                    &cursor,
+                    jni_str!("getString"),
+                    jni_sig!("(I)Ljava/lang/String;"),
+                    &[JValue::Int(index)],
+                )?
+                .l()?;
+            if !value.is_null() {
+                name = Some(java_string(env, value)?);
+            }
+        }
+    }
+    env.call_method(&cursor, jni_str!("close"), jni_sig!("()V"), &[])?;
+    Ok(name)
+}
+
 /// Copies the content behind a detached file descriptor into `imports/`.
-fn copy_import(fd: i32, mime: &str, imports: &std::path::Path) -> Option<PathBuf> {
+fn copy_import(
+    fd: i32,
+    name: Option<&str>,
+    mime: &str,
+    imports: &std::path::Path,
+) -> Option<PathBuf> {
     use std::os::fd::FromRawFd;
     // SAFETY: `detachFd` handed over this descriptor: this file now owns it and closes it.
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let extension = match mime {
-        "application/pdf" => "pdf",
-        "application/epub+zip" => "epub",
-        "application/vnd.comicbook-rar" | "application/x-cbr" => "cbr",
-        "application/vnd.comicbook+zip" | "application/x-cbz" => "cbz",
-        // An unknown type is recognized from the content of the file.
-        _ => "bin",
-    };
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    let target = imports.join(format!("import-{stamp}.{extension}"));
-    let copy = std::fs::create_dir_all(imports).and_then(|()| {
-        let mut out = std::fs::File::create(&target)?;
-        let mut buffer = vec![0u8; 1 << 16];
-        loop {
-            let n = file.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            std::io::Write::write_all(&mut out, &buffer[..n])?;
-        }
-        Ok(())
-    });
-    match copy {
-        Ok(()) => Some(target),
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    match crate::imports::store(file, name, mime, imports) {
+        Ok(path) => Some(path),
         Err(err) => {
             log::warn!("cannot copy the received file: {err}");
             None

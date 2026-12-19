@@ -40,6 +40,9 @@ slint = { version = "1.19.1", default-features = false, features = ["std", "comp
 slint-build = "1.19.1"
 winresource = "0.1.34"
 
+[dev-dependencies]
+tempfile = "3.27.0"
+
 # Packaging with cargo-apk2 (`cargo xtask apk`). Paths are relative to this file.
 # The manifest itself is android/AndroidManifest.xml; keep `package` and the
 # SDK versions here equal to its own.
