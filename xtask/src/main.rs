@@ -1,7 +1,9 @@
 //! Development tasks of e-reader, run with `cargo xtask <command>`.
 
 mod demo;
+mod dist;
 mod icons;
+mod licenses;
 mod pdfium;
 mod privacy;
 mod util;
@@ -17,7 +19,10 @@ commands:
   fetch-pdfium [--target host|windows-x64|linux-x64|android|all]
                          download the pinned PDFium build into vendor/pdfium/
   icons                  regenerate the Windows icon from its SVG source
-  demo-files             generate the synthetic documents into target/demo/";
+  demo-files             generate the synthetic documents into target/demo/
+  licenses               write the third-party notices into target/licenses/ (cargo-about)
+  dist --target windows|linux
+                         build in release mode and pack the application into dist/";
 
 fn main() {
     if let Err(err) = run() {
@@ -38,6 +43,11 @@ fn run() -> Result<()> {
         "privacy" => privacy::run(&root),
         "icons" => icons::run(&root),
         "demo-files" => demo::run(&root),
+        "licenses" => licenses::run(&root).map(drop),
+        "dist" => match util::option(rest, "--target")? {
+            Some(target) => dist::run(&root, target),
+            None => bail!("`dist` needs `--target windows` or `--target linux`"),
+        },
         "fetch-pdfium" => pdfium::fetch(&root, util::option(rest, "--target")?.unwrap_or("host")),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");

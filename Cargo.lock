@@ -6592,6 +6592,7 @@ dependencies = [
  "ico",
  "rars",
  "resvg 0.51.0",
+ "serde_json",
  "sha2",
  "tar",
  "ureq",

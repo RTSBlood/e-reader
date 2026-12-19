@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=e-reader
+GenericName=Book reader
+GenericName[fr]=Liseuse
+Comment=Read PDF, EPUB, CBZ and CBR books and image folders
+Comment[fr]=Lire des livres PDF, EPUB, CBZ et CBR et des dossiers d’images
+Exec=e-reader %f
+Icon=e-reader
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;application/epub+zip;application/vnd.comicbook+zip;application/vnd.comicbook-rar;application/x-cbz;application/x-cbr;
+Keywords=ebook;comic;manga;pdf;epub;cbz;cbr;
