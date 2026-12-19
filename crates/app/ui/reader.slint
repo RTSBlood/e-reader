@@ -2,6 +2,7 @@
 import { Theme } from "theme.slint";
 import { IconButton, Slider } from "widgets.slint";
 import { DocError, ErrorText } from "errors.slint";
+import { Panel, PanelsUi, ReaderPanels } from "reader-panels.slint";
 
 export struct PageRectData {
     x: length,
@@ -16,6 +17,14 @@ export struct TileData {
     width: length,
     height: length,
     image: image,
+}
+
+export struct HighlightData {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    current: bool,
 }
 
 export enum TurnKind { none, curl, slide }
@@ -33,6 +42,9 @@ export global ReaderUi {
     in property <bool> overlay;
     in property <bool> scroll-mode;
     in property <float> dimmer;
+    in property <bool> can-search;
+    in property <bool> bookmarked;
+    in property <[HighlightData]> highlights;
 
     // Main layer: pages, stretched tiles of the previous zoom, tiles.
     in property <[PageRectData]> pages;
@@ -69,6 +81,8 @@ export global ReaderUi {
     callback back();
     callback toggle-mode();
     callback seek(page: int);
+    callback open-panel(panel: Panel);
+    callback toggle-bookmark();
 }
 
 // Fills its parent; children use reading-area coordinates.
@@ -192,6 +206,15 @@ export component ReaderScreen inherits Rectangle {
         }
         if ReaderUi.turn == TurnKind.curl: Curl { }
 
+        for mark in ReaderUi.highlights: Rectangle {
+            x: mark.x;
+            y: mark.y;
+            width: mark.width;
+            height: mark.height;
+            border-radius: 2px;
+            background: mark.current ? Theme.accent.with-alpha(0.45) : #F5C542.with-alpha(0.40);
+        }
+
         Rectangle {
             background: #000000;
             opacity: ReaderUi.dimmer;
@@ -276,6 +299,27 @@ export component ReaderScreen inherits Rectangle {
                 overflow: elide;
                 horizontal-stretch: 1;
             }
+            if ReaderUi.can-search: IconButton {
+                icon: @image-url("icons/search.svg");
+                label: @tr("Search");
+                clicked => { ReaderUi.open-panel(Panel.search); }
+            }
+            IconButton {
+                icon: @image-url("icons/list.svg");
+                label: @tr("Contents and bookmarks");
+                clicked => { ReaderUi.open-panel(Panel.contents); }
+            }
+            IconButton {
+                icon: ReaderUi.bookmarked ? @image-url("icons/bookmark-check.svg") : @image-url("icons/bookmark-plus.svg");
+                label: ReaderUi.bookmarked ? @tr("Remove the bookmark") : @tr("Add a bookmark");
+                active: ReaderUi.bookmarked;
+                clicked => { ReaderUi.toggle-bookmark(); }
+            }
+            IconButton {
+                icon: @image-url("icons/sliders-horizontal.svg");
+                label: @tr("Reading settings");
+                clicked => { ReaderUi.open-panel(Panel.quick); }
+            }
             IconButton {
                 icon: ReaderUi.scroll-mode ? @image-url("icons/book-open.svg") : @image-url("icons/gallery-vertical.svg");
                 label: ReaderUi.scroll-mode ? @tr("Page by page") : @tr("Continuous scrolling");
@@ -310,15 +354,28 @@ export component ReaderScreen inherits Rectangle {
                     ReaderUi.seek(round(value));
                 }
             }
-            Text {
-                text: (bottom-bar.preview >= 0 ? bottom-bar.preview : ReaderUi.page) + " / " + ReaderUi.page-count;
-                font-size: Theme.text-s;
-                color: Theme.text-secondary;
-                vertical-alignment: center;
+            Rectangle {
                 horizontal-stretch: 0;
-                min-width: 72px;
-                horizontal-alignment: right;
+                min-width: 88px;
+                accessible-role: button;
+                accessible-label: @tr("Go to page");
+                accessible-action-default => { ReaderUi.open-panel(Panel.go-to); }
+                Text {
+                    width: 100%;
+                    text: (bottom-bar.preview >= 0 ? bottom-bar.preview : ReaderUi.page) + " / " + ReaderUi.page-count;
+                    font-size: Theme.text-s;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: right;
+                }
+                TouchArea {
+                    clicked => { ReaderUi.open-panel(Panel.go-to); }
+                }
             }
         }
+    }
+
+    ReaderPanels {
+        width: parent.width;
+        height: parent.height;
     }
 }

@@ -1,0 +1,543 @@
+//! Settings and About screens, and the panels of the reader: contents,
+//! bookmarks, search, quick settings, "go to page" and password.
+
+use super::{App, background};
+use crate::platform;
+use crate::settings_ui;
+use crate::{
+    AboutUi, AppWindow, BookmarkRow, OutlineRow, Panel, PanelsUi, ReaderUi, Screen, SearchRow,
+    SettingsUi,
+};
+use e_reader_core::document::{ErrorCode, OutlineItem, SearchHit};
+use e_reader_core::library::{self, Bookmark};
+use e_reader_core::settings::{Direction, Fit};
+use e_reader_core::view::Anchor;
+use e_reader_core::worker::Priority;
+use e_reader_core::worker::reading::{Highlights, LoadOutline, Search};
+use slint::{ComponentHandle, ModelRc, VecModel};
+use std::rc::Rc;
+
+/// The search of the reader.
+#[derive(Default)]
+pub struct SearchState {
+    pub id: u64,
+    pub query: String,
+    pub hits: Vec<SearchHit>,
+}
+
+fn page_of(anchor: &Anchor) -> i32 {
+    match anchor {
+        Anchor::Fixed { page, .. } => *page as i32 + 1,
+        Anchor::Reflow { section, .. } => *section as i32 + 1,
+    }
+}
+
+impl App {
+    pub(super) fn wire_settings(self: &Rc<Self>, window: &AppWindow) {
+        let ui = window.global::<SettingsUi>();
+        let weak = Rc::downgrade(self);
+        ui.on_set_choice(move |key, index| {
+            if let Some(app) = weak.upgrade() {
+                app.update_settings(|s| settings_ui::set_choice(s, key, index));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_set_number(move |key, value| {
+            if let Some(app) = weak.upgrade() {
+                app.update_settings(|s| settings_ui::set_number(s, key, value));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_set_switch(move |key, on| {
+            if let Some(app) = weak.upgrade() {
+                app.update_settings(|s| settings_ui::set_switch(s, key, on));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_remove_folder(move |index| {
+            if let Some(app) = weak.upgrade() {
+                app.update_settings(|s| {
+                    if (index as usize) < s.library_folders.len() {
+                        s.library_folders.remove(index as usize);
+                    }
+                });
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_rescan(move || {
+            if let Some(app) = weak.upgrade() {
+                app.start_background_checks();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_clear_covers(move || {
+            if let Some(app) = weak.upgrade() {
+                app.clear_covers();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_open_about(move || {
+            if let Some(app) = weak.upgrade() {
+                app.navigate(Screen::About);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_close(move || {
+            if let Some(app) = weak.upgrade() {
+                app.navigate(Screen::Library);
+            }
+        });
+
+        let about = window.global::<AboutUi>();
+        about.set_version(env!("CARGO_PKG_VERSION").into());
+        about.set_repository(env!("CARGO_PKG_REPOSITORY").into());
+        about.on_open_repository(|| platform::open_url(env!("CARGO_PKG_REPOSITORY")));
+        about.on_open_licenses(|| {
+            background(platform::licenses_file, |_, file| match file {
+                Some(file) => platform::open_url(&file.to_string_lossy()),
+                None => platform::open_url(concat!(env!("CARGO_PKG_REPOSITORY"), "/releases")),
+            })
+        });
+        let weak = Rc::downgrade(self);
+        about.on_close(move || {
+            if let Some(app) = weak.upgrade() {
+                app.navigate(Screen::Settings);
+            }
+        });
+    }
+
+    /// Deletes the saved covers off the interface thread; they are made again when shown.
+    fn clear_covers(self: &Rc<Self>) {
+        let dir = self.dirs.covers();
+        background(
+            move || {
+                let _ = std::fs::remove_dir_all(&dir);
+            },
+            |app, ()| {
+                app.library_view.borrow_mut().forget_all_covers();
+                app.refresh_library();
+            },
+        );
+    }
+
+    pub(super) fn wire_panels(self: &Rc<Self>, window: &AppWindow) {
+        let reader = window.global::<ReaderUi>();
+        let weak = Rc::downgrade(self);
+        reader.on_open_panel(move |panel| {
+            if let Some(app) = weak.upgrade() {
+                app.open_panel(panel);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        reader.on_toggle_bookmark(move || {
+            if let Some(app) = weak.upgrade() {
+                app.toggle_bookmark();
+            }
+        });
+
+        let ui = window.global::<PanelsUi>();
+        let weak = Rc::downgrade(self);
+        ui.on_close(move || {
+            if let Some(app) = weak.upgrade() {
+                app.close_panel();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_set_contents_tab(move |tab| {
+            if let Some(app) = weak.upgrade()
+                && let Some(window) = app.window()
+            {
+                window.global::<PanelsUi>().set_contents_tab(tab);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_open_outline(move |index| {
+            if let Some(app) = weak.upgrade() {
+                let target = app
+                    .outline
+                    .borrow()
+                    .get(index as usize)
+                    .map(|item| item.target);
+                if let Some(anchor) = target {
+                    app.jump(anchor, false);
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_open_bookmark(move |index| {
+            if let Some(app) = weak.upgrade() {
+                let anchor = app.bookmarks().get(index as usize).map(|b| b.anchor);
+                if let Some(anchor) = anchor {
+                    app.jump(anchor, false);
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_remove_bookmark(move |index| {
+            if let Some(app) = weak.upgrade() {
+                app.edit_bookmarks(|marks| {
+                    if (index as usize) < marks.len() {
+                        marks.remove(index as usize);
+                    }
+                });
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_search(move |text| {
+            if let Some(app) = weak.upgrade() {
+                app.search(text.to_string());
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_open_result(move |index| {
+            if let Some(app) = weak.upgrade() {
+                let target = app
+                    .search
+                    .borrow()
+                    .hits
+                    .get(index as usize)
+                    .map(|hit| hit.target);
+                if let Some(anchor) = target {
+                    app.reader.borrow_mut().go_to(anchor, true);
+                    app.close_panel_keeping_highlights();
+                    app.after_reader_input(Default::default());
+                }
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_go_to(move |page| {
+            if let Some(app) = weak.upgrade() {
+                let page = page.max(1) as u32 - 1;
+                app.jump(Anchor::Fixed { page, frac: 0.0 }, false);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_password(move |text| {
+            if let Some(app) = weak.upgrade() {
+                app.set_panel(Panel::None);
+                app.reader
+                    .borrow_mut()
+                    .reopen_with_password(&app.worker, text.to_string());
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_cancel_password(move || {
+            if let Some(app) = weak.upgrade() {
+                app.set_panel(Panel::None);
+                app.close_book();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_set_theme(move |index| {
+            if let Some(app) = weak.upgrade() {
+                app.update_settings(|s| s.theme = settings_ui::theme_of(index));
+                app.show_quick_settings();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_set_dimmer(move |value| {
+            if let Some(app) = weak.upgrade() {
+                app.update_settings(|s| s.dimmer = value);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_set_transition(move |index| {
+            if let Some(app) = weak.upgrade() {
+                app.update_settings(|s| s.page_transition = settings_ui::transition_of(index));
+                app.show_quick_settings();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_set_direction(move |index| {
+            if let Some(app) = weak.upgrade() {
+                let direction = if index == 1 {
+                    Direction::Rtl
+                } else {
+                    Direction::Ltr
+                };
+                app.set_book_layout(Some(direction), None);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ui.on_set_fit(move |index| {
+            if let Some(app) = weak.upgrade() {
+                let fit = if index == 1 { Fit::Width } else { Fit::Page };
+                app.set_book_layout(None, Some(fit));
+            }
+        });
+    }
+
+    fn set_panel(&self, panel: Panel) {
+        if let Some(window) = self.window() {
+            window.global::<PanelsUi>().set_panel(panel);
+        }
+    }
+
+    /// The open panel of the reader, if any.
+    pub(super) fn panel(&self) -> Panel {
+        self.window()
+            .map_or(Panel::None, |w| w.global::<PanelsUi>().get_panel())
+    }
+
+    pub fn open_panel(self: &Rc<Self>, panel: Panel) {
+        let Some(window) = self.window() else { return };
+        let ui = window.global::<PanelsUi>();
+        match panel {
+            Panel::Contents => {
+                self.show_bookmarks();
+                if let Some(epoch) = self.reader.borrow().epoch() {
+                    self.worker
+                        .submit(Priority::Interactive, Box::new(LoadOutline { epoch }));
+                }
+            }
+            Panel::Quick => self.show_quick_settings(),
+            Panel::GoTo => ui.set_page_count(window.global::<ReaderUi>().get_page_count()),
+            _ => {}
+        }
+        ui.set_panel(panel);
+    }
+
+    /// Closes the open panel; closing the search also clears its highlights.
+    pub(super) fn close_panel(self: &Rc<Self>) {
+        if self.panel() == Panel::Search {
+            *self.search.borrow_mut() = SearchState {
+                id: self.search.borrow().id,
+                ..Default::default()
+            };
+            self.worker.cancel_interactive();
+            self.reader.borrow_mut().clear_highlights();
+        }
+        self.set_panel(Panel::None);
+    }
+
+    fn close_panel_keeping_highlights(&self) {
+        self.set_panel(Panel::None);
+    }
+
+    fn jump(self: &Rc<Self>, anchor: Anchor, hit: bool) {
+        self.reader.borrow_mut().go_to(anchor, hit);
+        self.set_panel(Panel::None);
+        self.after_reader_input(Default::default());
+    }
+
+    pub(super) fn outline_ready(&self, epoch: u64, items: Vec<OutlineItem>) {
+        if self.reader.borrow().epoch() != Some(epoch) {
+            return;
+        }
+        let rows: Vec<OutlineRow> = items
+            .iter()
+            .map(|item| OutlineRow {
+                title: item.title.clone().into(),
+                level: item.level as i32,
+                page: page_of(&item.target),
+            })
+            .collect();
+        *self.outline.borrow_mut() = items;
+        if let Some(window) = self.window() {
+            window
+                .global::<PanelsUi>()
+                .set_outline(ModelRc::new(VecModel::from(rows)));
+        }
+    }
+
+    /// Starts a search, for the command-line checks.
+    #[cfg(feature = "devtools")]
+    pub fn run_search(self: &Rc<Self>, query: String) {
+        self.search(query);
+    }
+
+    fn search(self: &Rc<Self>, query: String) {
+        let Some(epoch) = self.reader.borrow().epoch() else {
+            return;
+        };
+        self.worker.cancel_interactive();
+        self.reader.borrow_mut().clear_highlights();
+        let id = self.search.borrow().id + 1;
+        *self.search.borrow_mut() = SearchState {
+            id,
+            query: query.clone(),
+            hits: Vec::new(),
+        };
+        if let Some(window) = self.window() {
+            let ui = window.global::<PanelsUi>();
+            ui.set_results(ModelRc::new(VecModel::<SearchRow>::default()));
+            ui.set_result_count(0);
+            ui.set_searching(!query.trim().is_empty());
+        }
+        if !query.trim().is_empty() {
+            self.worker.submit(
+                Priority::Interactive,
+                Box::new(Search {
+                    epoch,
+                    id,
+                    query,
+                    next: 0,
+                    found: 0,
+                }),
+            );
+        }
+    }
+
+    pub(super) fn search_progress(
+        self: &Rc<Self>,
+        epoch: u64,
+        id: u64,
+        hits: Vec<SearchHit>,
+        done: bool,
+    ) {
+        if self.reader.borrow().epoch() != Some(epoch) || self.search.borrow().id != id {
+            return;
+        }
+        self.search.borrow_mut().hits.extend(hits);
+        let state = self.search.borrow();
+        let rows: Vec<SearchRow> = state
+            .hits
+            .iter()
+            .map(|h| SearchRow {
+                page: h.page as i32 + 1,
+                before: h.before.trim_start().into(),
+                matched: h.matched.clone().into(),
+                after: h.after.trim_end().into(),
+            })
+            .collect();
+        if let Some(window) = self.window() {
+            let ui = window.global::<PanelsUi>();
+            ui.set_result_count(rows.len() as i32);
+            ui.set_results(ModelRc::new(VecModel::from(rows)));
+            ui.set_searching(!done);
+        }
+        drop(state);
+        self.request_highlights();
+    }
+
+    /// Asks for the matches on the pages on screen that do not have them yet.
+    pub(super) fn request_highlights(&self) {
+        let query = self.search.borrow().query.clone();
+        let Some(epoch) = self.reader.borrow().epoch() else {
+            return;
+        };
+        if query.trim().is_empty() {
+            return;
+        }
+        let reader = self.reader.borrow();
+        let pages: Vec<usize> = reader
+            .visible_pages()
+            .into_iter()
+            .filter(|p| !reader.has_highlights(*p))
+            .collect();
+        drop(reader);
+        if !pages.is_empty() {
+            self.worker.submit(
+                Priority::Interactive,
+                Box::new(Highlights {
+                    epoch,
+                    pages,
+                    query,
+                }),
+            );
+        }
+    }
+
+    /// Shows the password dialog after a refused opening.
+    pub(super) fn ask_password(&self, error: ErrorCode) {
+        if let Some(window) = self.window() {
+            let ui = window.global::<PanelsUi>();
+            ui.set_password_wrong(error == ErrorCode::PasswordIncorrect);
+            ui.set_panel(Panel::Password);
+        }
+    }
+
+    fn bookmarks(&self) -> Vec<Bookmark> {
+        let id = self.reading.borrow().clone();
+        id.and_then(|id| self.library.borrow().get(&id).map(|b| b.bookmarks.clone()))
+            .unwrap_or_default()
+    }
+
+    fn edit_bookmarks(self: &Rc<Self>, change: impl FnOnce(&mut Vec<Bookmark>)) {
+        let Some(id) = self.reading.borrow().clone() else {
+            return;
+        };
+        if let Some(book) = self.library.borrow_mut().get_mut(&id) {
+            change(&mut book.bookmarks);
+            book.bookmarks.sort_by_key(|b| page_of(&b.anchor));
+        }
+        self.schedule_library_save();
+        self.show_bookmarks();
+    }
+
+    fn toggle_bookmark(self: &Rc<Self>) {
+        let Some((anchor, _, _)) = self.reader.borrow().position() else {
+            return;
+        };
+        let page = page_of(&anchor);
+        self.edit_bookmarks(|marks| {
+            if marks.iter().any(|b| page_of(&b.anchor) == page) {
+                marks.retain(|b| page_of(&b.anchor) != page);
+            } else {
+                marks.push(Bookmark {
+                    anchor,
+                    label: String::new(),
+                    created_at: library::now(),
+                });
+            }
+        });
+    }
+
+    /// Shows the bookmarks of the open book and whether the page has one.
+    pub(super) fn show_bookmarks(&self) {
+        let marks = self.bookmarks();
+        let page = self
+            .reader
+            .borrow()
+            .position()
+            .map(|(anchor, ..)| page_of(&anchor));
+        let Some(window) = self.window() else { return };
+        let rows: Vec<BookmarkRow> = marks
+            .iter()
+            .map(|b| BookmarkRow {
+                page: page_of(&b.anchor),
+            })
+            .collect();
+        window
+            .global::<ReaderUi>()
+            .set_bookmarked(page.is_some_and(|p| rows.iter().any(|r| r.page == p)));
+        window
+            .global::<PanelsUi>()
+            .set_bookmarks(ModelRc::new(VecModel::from(rows)));
+    }
+
+    fn show_quick_settings(&self) {
+        let settings = self.settings();
+        let (direction, fit) = self.reader.borrow().book_layout();
+        let paged =
+            self.reader.borrow().mode() == Some(e_reader_core::settings::ReadingMode::Paged);
+        let Some(window) = self.window() else { return };
+        let ui = window.global::<PanelsUi>();
+        ui.set_theme(window.global::<SettingsUi>().get_theme());
+        ui.set_dimmer(settings.dimmer);
+        ui.set_transition(settings_ui::transition_index(settings.page_transition));
+        ui.set_direction(i32::from(
+            direction.unwrap_or(settings.reading_direction) == Direction::Rtl,
+        ));
+        ui.set_fit(i32::from(fit.unwrap_or(settings.paged_fit) == Fit::Width));
+        ui.set_paged(paged);
+    }
+
+    /// Direction or fit chosen for this book only.
+    fn set_book_layout(self: &Rc<Self>, direction: Option<Direction>, fit: Option<Fit>) {
+        let settings = self.settings();
+        let tone = self.tone();
+        self.reader
+            .borrow_mut()
+            .set_book_layout(direction, fit, &settings, tone);
+        if let Some(id) = self.reading.borrow().clone()
+            && let Some(book) = self.library.borrow_mut().get_mut(&id)
+        {
+            book.direction = direction.or(book.direction);
+            book.fit = fit.or(book.fit);
+        }
+        self.schedule_library_save();
+        self.show_quick_settings();
+        self.after_reader_input(Default::default());
+    }
+}

@@ -89,3 +89,26 @@ pub fn home_dir() -> PathBuf {
     directories::UserDirs::new()
         .map_or_else(|| PathBuf::from("."), |user| user.home_dir().to_path_buf())
 }
+
+/// Opens a web address or a file with the default application of the system.
+pub fn open_url(url: &str) {
+    let result = if cfg!(windows) {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).spawn()
+    };
+    if let Err(err) = result {
+        log::warn!("cannot open a link: {err}");
+    }
+}
+
+/// The third-party notices shipped next to the executable, if any.
+pub fn licenses_file() -> Option<PathBuf> {
+    let file = std::env::current_exe()
+        .ok()?
+        .parent()?
+        .join("THIRD-PARTY-NOTICES.html");
+    file.is_file().then_some(file)
+}

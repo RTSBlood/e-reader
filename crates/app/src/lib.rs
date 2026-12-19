@@ -9,6 +9,7 @@ mod logging;
 mod models;
 mod platform;
 mod reader;
+mod settings_ui;
 
 slint::include_modules!();
 

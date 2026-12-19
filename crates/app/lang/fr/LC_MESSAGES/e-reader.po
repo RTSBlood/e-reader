@@ -174,3 +174,203 @@ msgstr "Ouvrir ce dossier comme livre d’images"
 
 msgid "Add this folder to the library"
 msgstr "Ajouter ce dossier à la bibliothèque"
+
+msgid "About"
+msgstr "À propos"
+
+msgid "Version {}"
+msgstr "Version {}"
+
+msgid "Free software under the MIT or Apache 2.0 license."
+msgstr "Logiciel libre sous licence MIT ou Apache 2.0."
+
+msgid "Source code"
+msgstr "Code source"
+
+msgid "All licenses"
+msgstr "Toutes les licences"
+
+msgid "Third-party components"
+msgstr "Composants tiers"
+
+msgid "Contents"
+msgstr "Sommaire"
+
+msgid "Bookmarks"
+msgstr "Marque-pages"
+
+msgid "This document has no table of contents."
+msgstr "Ce document n’a pas de sommaire."
+
+msgid "No bookmarks yet. Use the bookmark button to mark the current page."
+msgstr "Aucun marque-page pour l’instant. Utilisez le bouton marque-page pour marquer la page en cours."
+
+msgid "Page {}"
+msgstr "Page {}"
+
+msgid "Delete the bookmark"
+msgstr "Supprimer le marque-page"
+
+msgid "Search"
+msgstr "Rechercher"
+
+msgid "Search in the document"
+msgstr "Rechercher dans le document"
+
+msgid "Searching… {} results"
+msgstr "Recherche… {} résultats"
+
+msgid "Dimming"
+msgstr "Assombrissement"
+
+msgid "Page turn"
+msgstr "Tournage des pages"
+
+msgid "Curl"
+msgstr "Courbure"
+
+msgid "Slide"
+msgstr "Glissement"
+
+msgid "None"
+msgstr "Aucune"
+
+msgid "Reading direction"
+msgstr "Sens de lecture"
+
+msgid "Left to right"
+msgstr "De gauche à droite"
+
+msgid "Right to left"
+msgstr "De droite à gauche"
+
+msgid "Fit"
+msgstr "Ajustement"
+
+msgid "Whole page"
+msgstr "Page entière"
+
+msgid "Width"
+msgstr "Largeur"
+
+msgid "Go to page"
+msgstr "Aller à la page"
+
+msgid "Page number (1 to {})"
+msgstr "Numéro de page (1 à {})"
+
+msgid "Cancel"
+msgstr "Annuler"
+
+msgid "Go"
+msgstr "Aller"
+
+msgid "Password"
+msgstr "Mot de passe"
+
+msgid "The password is incorrect. Try again."
+msgstr "Le mot de passe est incorrect. Réessayez."
+
+msgid "Open"
+msgstr "Ouvrir"
+
+msgid "Contents and bookmarks"
+msgstr "Sommaire et marque-pages"
+
+msgid "Remove the bookmark"
+msgstr "Retirer le marque-page"
+
+msgid "Add a bookmark"
+msgstr "Ajouter un marque-page"
+
+msgid "Reading settings"
+msgstr "Réglages de lecture"
+
+msgid "Keep the screen on while reading"
+msgstr "Garder l’écran allumé pendant la lecture"
+
+msgid "Reading"
+msgstr "Lecture"
+
+msgid "Documents open in"
+msgstr "Ouverture des documents"
+
+msgid "Comics and images open in"
+msgstr "Ouverture des BD et images"
+
+msgid "Automatic"
+msgstr "Automatique"
+
+msgid "Scrolling"
+msgstr "Défilement"
+
+msgid "Fit in page by page mode"
+msgstr "Ajustement en mode page par page"
+
+msgid "Tap the sides to turn pages"
+msgstr "Toucher les côtés pour tourner les pages"
+
+msgid "Page width in scrolling mode"
+msgstr "Largeur des pages en défilement"
+
+msgid "{} px"
+msgstr "{} px"
+
+msgid "{}%"
+msgstr "{} %"
+
+msgid "PDF"
+msgstr "PDF"
+
+msgid "Invert pages in the dark theme"
+msgstr "Inverser les pages en thème sombre"
+
+msgid "EPUB"
+msgstr "EPUB"
+
+msgid "Font"
+msgstr "Police"
+
+msgid "Serif"
+msgstr "Avec empattements"
+
+msgid "Sans serif"
+msgstr "Sans empattements"
+
+msgid "Text size"
+msgstr "Taille du texte"
+
+msgid "Line spacing"
+msgstr "Interligne"
+
+msgid "Margins"
+msgstr "Marges"
+
+msgid "Justify text"
+msgstr "Justifier le texte"
+
+msgid "Library"
+msgstr "Bibliothèque"
+
+msgid "Stop watching this folder"
+msgstr "Ne plus surveiller ce dossier"
+
+msgid "No watched folder. Add one from the file browser."
+msgstr "Aucun dossier surveillé. Ajoutez-en un depuis l’explorateur de fichiers."
+
+msgid "Scan again"
+msgstr "Relancer le parcours"
+
+msgid "Clear the cover cache"
+msgstr "Vider le cache des couvertures"
+
+msgid "About e-reader"
+msgstr "À propos d’e-reader"
+
+msgid "A lightweight reader for PDF, EPUB, CBZ, CBR and folders of images. It never connects to the network."
+msgstr "Une liseuse légère pour les PDF, EPUB, CBZ, CBR et dossiers d’images. Elle ne se connecte jamais au réseau."
+
+msgid "{n} result"
+msgid_plural "{n} results"
+msgstr[0] "{n} résultat"
+msgstr[1] "{n} résultats"

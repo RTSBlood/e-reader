@@ -1,0 +1,352 @@
+// Panels of the reader: contents and bookmarks, search, quick settings,
+// "go to page" and the password of protected PDF files.
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { IconButton, TextButton, TextField, Segmented, Slider, Sheet, Dialog, ListRow, SectionHeader } from "widgets.slint";
+
+export enum Panel { none, contents, search, quick, go-to, password }
+
+export struct OutlineRow {
+    title: string,
+    level: int,
+    // From 1.
+    page: int,
+}
+
+export struct BookmarkRow {
+    page: int,
+}
+
+export struct SearchRow {
+    page: int,
+    before: string,
+    matched: string,
+    after: string,
+}
+
+export global PanelsUi {
+    in property <Panel> panel;
+    // 0 = contents, 1 = bookmarks.
+    in property <int> contents-tab;
+    in property <[OutlineRow]> outline;
+    in property <[BookmarkRow]> bookmarks;
+    in property <[SearchRow]> results;
+    in property <bool> searching;
+    in property <int> result-count;
+    in property <bool> password-wrong;
+    in property <int> page-count;
+
+    // Quick settings.
+    in property <int> theme;
+    in property <float> dimmer;
+    in property <int> transition;
+    in property <int> direction;
+    in property <int> fit;
+    in property <bool> paged;
+
+    callback close();
+    callback set-contents-tab(index: int);
+    callback open-outline(index: int);
+    callback open-bookmark(index: int);
+    callback remove-bookmark(index: int);
+    callback search(text: string);
+    callback open-result(index: int);
+    callback go-to(page: int);
+    callback password(text: string);
+    callback cancel-password();
+    callback set-theme(index: int);
+    callback set-dimmer(value: float);
+    callback set-transition(index: int);
+    callback set-direction(index: int);
+    callback set-fit(index: int);
+}
+
+component SidePanel inherits Rectangle {
+    in property <string> title;
+    in property <bool> right;
+    background: Theme.scrim;
+    TouchArea {
+        clicked => { PanelsUi.close(); }
+    }
+    Rectangle {
+        x: root.right ? root.width - self.width : 0;
+        width: min(root.width - 48px, 400px);
+        background: Theme.surface;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #00000040;
+        TouchArea { }
+        VerticalLayout {
+            Rectangle {
+                height: Theme.bar-height;
+                HorizontalLayout {
+                    padding-left: Theme.space-l;
+                    padding-right: Theme.space-xs;
+                    Text {
+                        text: root.title;
+                        font-size: Theme.text-l;
+                        font-weight: 600;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    IconButton {
+                        icon: @image-url("icons/x.svg");
+                        label: @tr("Close");
+                        clicked => { PanelsUi.close(); }
+                    }
+                }
+            }
+            @children
+        }
+    }
+}
+
+component ContentsPanel inherits SidePanel {
+    title: @tr("Contents");
+    HorizontalLayout {
+        padding-left: Theme.space-l;
+        padding-bottom: Theme.space-s;
+        alignment: start;
+        Segmented {
+            label: @tr("Contents");
+            options: [@tr("Contents"), @tr("Bookmarks")];
+            current: PanelsUi.contents-tab;
+            selected(i) => { PanelsUi.set-contents-tab(i); }
+        }
+    }
+    if PanelsUi.contents-tab == 0 && PanelsUi.outline.length == 0: Text {
+        text: @tr("This document has no table of contents.");
+        font-size: Theme.text-s;
+        color: Theme.text-secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+        vertical-stretch: 1;
+    }
+    if PanelsUi.contents-tab == 0 && PanelsUi.outline.length > 0: ListView {
+        vertical-stretch: 1;
+        for entry[index] in PanelsUi.outline: ListRow {
+            title: entry.title;
+            trailing: entry.page;
+            indent: min(entry.level, 6) * 16px;
+            clicked => { PanelsUi.open-outline(index); }
+        }
+    }
+    if PanelsUi.contents-tab == 1 && PanelsUi.bookmarks.length == 0: Text {
+        text: @tr("No bookmarks yet. Use the bookmark button to mark the current page.");
+        font-size: Theme.text-s;
+        color: Theme.text-secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+        vertical-stretch: 1;
+    }
+    if PanelsUi.contents-tab == 1 && PanelsUi.bookmarks.length > 0: ListView {
+        vertical-stretch: 1;
+        for mark[index] in PanelsUi.bookmarks: HorizontalLayout {
+            ListRow {
+                icon: @image-url("icons/bookmark.svg");
+                title: @tr("Page {}", mark.page);
+                clicked => { PanelsUi.open-bookmark(index); }
+            }
+            IconButton {
+                icon: @image-url("icons/trash.svg");
+                label: @tr("Delete the bookmark");
+                clicked => { PanelsUi.remove-bookmark(index); }
+            }
+        }
+    }
+}
+
+component SearchPanel inherits SidePanel {
+    title: @tr("Search");
+    right: true;
+    HorizontalLayout {
+        padding-left: Theme.space-l;
+        padding-right: Theme.space-l;
+        padding-bottom: Theme.space-s;
+        field := TextField {
+            placeholder: @tr("Search in the document");
+            accepted(text) => { PanelsUi.search(text); }
+            init => { self.start-editing(); }
+        }
+    }
+    Text {
+        text: PanelsUi.searching ? @tr("Searching… {} results", PanelsUi.result-count)
+            : @tr("{n} result" | "{n} results" % PanelsUi.result-count);
+        font-size: Theme.text-xs;
+        color: Theme.text-secondary;
+        height: 24px;
+        horizontal-alignment: center;
+    }
+    ListView {
+        vertical-stretch: 1;
+        for hit[index] in PanelsUi.results: Rectangle {
+            height: excerpt.preferred-height + 2 * Theme.space-s;
+            background: hit-touch.pressed ? Theme.pressed : transparent;
+            accessible-role: list-item;
+            accessible-label: hit.before + hit.matched + hit.after;
+            accessible-action-default => { PanelsUi.open-result(index); }
+            excerpt := VerticalLayout {
+                padding-left: Theme.space-l;
+                padding-right: Theme.space-l;
+                padding-top: Theme.space-s;
+                spacing: 2px;
+                Text {
+                    text: @tr("Page {}", hit.page);
+                    font-size: Theme.text-xs;
+                    font-weight: 700;
+                    color: Theme.accent;
+                }
+                Text {
+                    text: "…" + hit.before + "«" + hit.matched + "»" + hit.after + "…";
+                    font-size: Theme.text-s;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+            }
+            hit-touch := TouchArea {
+                clicked => { PanelsUi.open-result(index); }
+            }
+        }
+    }
+}
+
+component SettingLine inherits VerticalLayout {
+    in property <string> title;
+    spacing: Theme.space-xs;
+    Text {
+        text: root.title;
+        font-size: Theme.text-s;
+        color: Theme.text-secondary;
+    }
+    HorizontalLayout {
+        alignment: start;
+        @children
+    }
+}
+
+component QuickSettings inherits Sheet {
+    open: true;
+    sheet-height: 420px;
+    dismissed => { PanelsUi.close(); }
+    VerticalLayout {
+        padding: Theme.space-xl;
+        spacing: Theme.space-m;
+        SettingLine {
+            title: @tr("Theme");
+            Segmented {
+                label: @tr("Theme");
+                options: [@tr("System"), @tr("Light"), @tr("Sepia"), @tr("Dark")];
+                current: PanelsUi.theme;
+                selected(i) => { PanelsUi.set-theme(i); }
+            }
+        }
+        SettingLine {
+            title: @tr("Dimming");
+            Slider {
+                width: 260px;
+                minimum: 0;
+                maximum: 0.8;
+                value: PanelsUi.dimmer;
+                label: @tr("Dimming");
+                moved(v) => { PanelsUi.set-dimmer(v); }
+                released(v) => { PanelsUi.set-dimmer(v); }
+            }
+        }
+        if PanelsUi.paged: SettingLine {
+            title: @tr("Page turn");
+            Segmented {
+                label: @tr("Page turn");
+                options: [@tr("Curl"), @tr("Slide"), @tr("None")];
+                current: PanelsUi.transition;
+                selected(i) => { PanelsUi.set-transition(i); }
+            }
+        }
+        SettingLine {
+            title: @tr("Reading direction");
+            Segmented {
+                label: @tr("Reading direction");
+                options: [@tr("Left to right"), @tr("Right to left")];
+                current: PanelsUi.direction;
+                selected(i) => { PanelsUi.set-direction(i); }
+            }
+        }
+        if PanelsUi.paged: SettingLine {
+            title: @tr("Fit");
+            Segmented {
+                label: @tr("Fit");
+                options: [@tr("Whole page"), @tr("Width")];
+                current: PanelsUi.fit;
+                selected(i) => { PanelsUi.set-fit(i); }
+            }
+        }
+    }
+}
+
+component GoToDialog inherits Dialog {
+    title: @tr("Go to page");
+    dismissed => { PanelsUi.close(); }
+    property <string> value;
+    field := TextField {
+        placeholder: @tr("Page number (1 to {})", PanelsUi.page-count);
+        input-type: InputType.number;
+        edited(text) => { root.value = text; }
+        accepted(text) => { PanelsUi.go-to(text.to-float()); }
+        init => { self.start-editing(); }
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: Theme.space-s;
+        TextButton {
+            text: @tr("Cancel");
+            clicked => { PanelsUi.close(); }
+        }
+        TextButton {
+            text: @tr("Go");
+            primary: true;
+            enabled: root.value.is-float();
+            clicked => { PanelsUi.go-to(root.value.to-float()); }
+        }
+    }
+}
+
+component PasswordDialog inherits Dialog {
+    title: @tr("Password");
+    dismissed => { PanelsUi.cancel-password(); }
+    property <string> value;
+    Text {
+        text: PanelsUi.password-wrong ? @tr("The password is incorrect. Try again.") : @tr("This document is protected by a password.");
+        font-size: Theme.text-s;
+        color: PanelsUi.password-wrong ? Theme.accent : Theme.text-secondary;
+        wrap: word-wrap;
+    }
+    TextField {
+        input-type: InputType.password;
+        placeholder: @tr("Password");
+        edited(text) => { root.value = text; }
+        accepted(text) => { PanelsUi.password(text); }
+        init => { self.start-editing(); }
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: Theme.space-s;
+        TextButton {
+            text: @tr("Cancel");
+            clicked => { PanelsUi.cancel-password(); }
+        }
+        TextButton {
+            text: @tr("Open");
+            primary: true;
+            clicked => { PanelsUi.password(root.value); }
+        }
+    }
+}
+
+export component ReaderPanels inherits Rectangle {
+    if PanelsUi.panel == Panel.contents: ContentsPanel { }
+    if PanelsUi.panel == Panel.search: SearchPanel { }
+    if PanelsUi.panel == Panel.quick: QuickSettings { }
+    if PanelsUi.panel == Panel.go-to: GoToDialog { }
+    if PanelsUi.panel == Panel.password: PasswordDialog { }
+}

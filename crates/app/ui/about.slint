@@ -1,0 +1,171 @@
+import { ScrollView, AboutSlint, Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { IconButton, TextButton, SectionHeader } from "widgets.slint";
+
+export global AboutUi {
+    in property <string> version;
+    in property <string> repository;
+
+    callback open-repository();
+    callback open-licenses();
+    callback close();
+}
+
+component Component inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> license;
+    padding-left: Theme.space-l;
+    padding-right: Theme.space-l;
+    spacing: Theme.space-m;
+    Text {
+        text: root.name;
+        font-size: Theme.text-s;
+        color: Theme.text;
+        horizontal-stretch: 1;
+        wrap: word-wrap;
+    }
+    Text {
+        text: root.license;
+        font-size: Theme.text-s;
+        color: Theme.text-secondary;
+        horizontal-alignment: right;
+    }
+}
+
+export component AboutScreen inherits Rectangle {
+    background: Theme.bg;
+
+    VerticalLayout {
+        Rectangle {
+            height: Theme.bar-height;
+            background: Theme.surface;
+            HorizontalLayout {
+                padding-left: Theme.space-xs;
+                spacing: Theme.space-xs;
+                IconButton {
+                    icon: @image-url("icons/arrow-left.svg");
+                    label: @tr("Back");
+                    clicked => { AboutUi.close(); }
+                }
+                Text {
+                    text: @tr("About");
+                    font-size: Theme.text-l;
+                    font-weight: 600;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.divider;
+            }
+        }
+
+        ScrollView {
+            HorizontalLayout {
+                alignment: center;
+                VerticalLayout {
+                    max-width: 640px;
+                    padding-top: Theme.space-xl;
+                    padding-bottom: Theme.space-xl;
+                    spacing: Theme.space-m;
+                    alignment: start;
+
+                    HorizontalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("../assets/icon/e-reader.svg");
+                            width: 72px;
+                            height: 72px;
+                        }
+                    }
+                    Text {
+                        text: "e-reader";
+                        font-size: Theme.text-xl;
+                        font-weight: 700;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: @tr("Version {}", AboutUi.version);
+                        font-size: Theme.text-s;
+                        color: Theme.text-secondary;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: @tr("A lightweight reader for PDF, EPUB, CBZ, CBR and folders of images. It never connects to the network.");
+                        font-size: Theme.text-s;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: @tr("Free software under the MIT or Apache 2.0 license.");
+                        font-size: Theme.text-s;
+                        color: Theme.text-secondary;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: Theme.space-s;
+                        TextButton {
+                            text: @tr("Source code");
+                            clicked => { AboutUi.open-repository(); }
+                        }
+                        TextButton {
+                            text: @tr("All licenses");
+                            clicked => { AboutUi.open-licenses(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: Theme.space-l;
+                        padding-top: Theme.space-m;
+                        SectionHeader {
+                            text: @tr("Third-party components");
+                        }
+                    }
+                    Component {
+                        name: "Slint";
+                        license: "Royalty-free 2.0";
+                    }
+                    Component {
+                        name: "PDFium";
+                        license: "BSD-3-Clause, Apache-2.0";
+                    }
+                    Component {
+                        name: "Literata";
+                        license: "OFL-1.1";
+                    }
+                    Component {
+                        name: "Lucide";
+                        license: "ISC";
+                    }
+                    Component {
+                        name: "pdfium-render, image, zip, cosmic-text, serde";
+                        license: "MIT, Apache-2.0";
+                    }
+
+                    HorizontalLayout {
+                        alignment: center;
+                        padding-top: Theme.space-l;
+                        // The widget follows the color scheme of the system,
+                        // so it sits on a card of that scheme.
+                        Rectangle {
+                            border-radius: Theme.radius-m;
+                            background: Palette.color-scheme == ColorScheme.dark ? #1C1C1C : #FFFFFF;
+                            HorizontalLayout {
+                                padding: Theme.space-l;
+                                AboutSlint {
+                                    preferred-width: 320px;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

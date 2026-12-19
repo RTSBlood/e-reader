@@ -1,37 +1,104 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { IconButton, Segmented, SectionHeader } from "widgets.slint";
+import { IconButton, TextButton, Segmented, Slider, Switch, SectionHeader, ListRow } from "widgets.slint";
+
+export enum SettingKey {
+    language, theme, keep-screen-on, dimmer, mode-documents, mode-images, transition, direction,
+    tap-zones, fit, scroll-max-width, pdf-invert, epub-font, epub-font-size, epub-line-height,
+    epub-margin, epub-justify
+}
 
 export global SettingsUi {
-    // 0 = system, 1 = English, 2 = French.
     in property <int> language;
-    // 0 = system, 1 = light, 2 = sepia, 3 = dark.
     in property <int> theme;
+    in property <bool> keep-screen-on;
+    in property <float> dimmer;
+    in property <int> mode-documents;
+    in property <int> mode-images;
+    in property <int> transition;
+    in property <int> direction;
+    in property <bool> tap-zones;
+    in property <int> fit;
+    in property <float> scroll-max-width;
+    in property <bool> pdf-invert;
+    in property <int> epub-font;
+    in property <float> epub-font-size;
+    in property <float> epub-line-height;
+    in property <float> epub-margin;
+    in property <bool> epub-justify;
+    in property <[string]> folders;
+    in property <bool> mobile;
 
-    callback set-language(index: int);
-    callback set-theme(index: int);
+    callback set-choice(key: SettingKey, index: int);
+    callback set-number(key: SettingKey, value: float);
+    callback set-switch(key: SettingKey, on: bool);
+    callback remove-folder(index: int);
+    callback rescan();
+    callback clear-covers();
+    callback open-about();
     callback close();
 }
 
-// A setting: its name above its control.
-component SettingRow inherits Rectangle {
+// A setting: its name and value above its control.
+component SettingRow inherits VerticalLayout {
     in property <string> title;
-    VerticalLayout {
-        padding-left: Theme.space-l;
-        padding-right: Theme.space-l;
-        padding-top: Theme.space-s;
-        padding-bottom: Theme.space-s;
-        spacing: Theme.space-xs;
+    in property <string> value;
+    padding-left: Theme.space-l;
+    padding-right: Theme.space-l;
+    padding-top: Theme.space-s;
+    padding-bottom: Theme.space-s;
+    spacing: Theme.space-xs;
+    HorizontalLayout {
         Text {
             text: root.title;
             font-size: Theme.text-m;
             color: Theme.text;
             overflow: elide;
+            horizontal-stretch: 1;
         }
-        HorizontalLayout {
-            alignment: start;
-            @children
+        Text {
+            text: root.value;
+            font-size: Theme.text-s;
+            color: Theme.text-secondary;
+            horizontal-stretch: 0;
         }
+    }
+    HorizontalLayout {
+        alignment: start;
+        @children
+    }
+}
+
+// A setting turned on and off.
+component SwitchRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <bool> checked;
+    callback toggled(on: bool);
+    padding-left: Theme.space-l;
+    padding-right: Theme.space-l;
+    Text {
+        text: root.title;
+        font-size: Theme.text-m;
+        color: Theme.text;
+        vertical-alignment: center;
+        wrap: word-wrap;
+        horizontal-stretch: 1;
+    }
+    Switch {
+        label: root.title;
+        checked: root.checked;
+        toggled(on) => { root.toggled(on); }
+    }
+}
+
+component Section inherits HorizontalLayout {
+    in property <string> title;
+    padding-left: Theme.space-l;
+    padding-top: Theme.space-l;
+    SectionHeader {
+        text: root.title;
+        height: 28px;
+        vertical-alignment: center;
     }
 }
 
@@ -67,34 +134,221 @@ export component SettingsScreen inherits Rectangle {
         }
 
         ScrollView {
-            VerticalLayout {
-                padding-top: Theme.space-s;
-                padding-bottom: Theme.space-xl;
-                alignment: start;
-                HorizontalLayout {
-                    padding-left: Theme.space-l;
-                    SectionHeader {
-                        text: @tr("General");
-                        height: 32px;
-                        vertical-alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                VerticalLayout {
+                    max-width: 720px;
+                    padding-bottom: Theme.space-xl;
+                    alignment: start;
+
+                    Section { title: @tr("General"); }
+                    SettingRow {
+                        title: @tr("Language");
+                        Segmented {
+                            label: @tr("Language");
+                            options: [@tr("System"), "English", "Français"];
+                            current: SettingsUi.language;
+                            selected(i) => { SettingsUi.set-choice(SettingKey.language, i); }
+                        }
                     }
-                }
-                SettingRow {
-                    title: @tr("Language");
-                    Segmented {
-                        label: @tr("Language");
-                        options: [@tr("System"), "English", "Français"];
-                        current: SettingsUi.language;
-                        selected(i) => { SettingsUi.set-language(i); }
+                    SettingRow {
+                        title: @tr("Theme");
+                        Segmented {
+                            label: @tr("Theme");
+                            options: [@tr("System"), @tr("Light"), @tr("Sepia"), @tr("Dark")];
+                            current: SettingsUi.theme;
+                            selected(i) => { SettingsUi.set-choice(SettingKey.theme, i); }
+                        }
                     }
-                }
-                SettingRow {
-                    title: @tr("Theme");
-                    Segmented {
-                        label: @tr("Theme");
-                        options: [@tr("System"), @tr("Light"), @tr("Sepia"), @tr("Dark")];
-                        current: SettingsUi.theme;
-                        selected(i) => { SettingsUi.set-theme(i); }
+                    if SettingsUi.mobile: SwitchRow {
+                        title: @tr("Keep the screen on while reading");
+                        checked: SettingsUi.keep-screen-on;
+                        toggled(on) => { SettingsUi.set-switch(SettingKey.keep-screen-on, on); }
+                    }
+
+                    Section { title: @tr("Reading"); }
+                    SettingRow {
+                        title: @tr("Documents open in");
+                        Segmented {
+                            label: @tr("Documents open in");
+                            options: [@tr("Page by page"), @tr("Continuous scrolling")];
+                            current: SettingsUi.mode-documents;
+                            selected(i) => { SettingsUi.set-choice(SettingKey.mode-documents, i); }
+                        }
+                    }
+                    SettingRow {
+                        title: @tr("Comics and images open in");
+                        Segmented {
+                            label: @tr("Comics and images open in");
+                            options: [@tr("Automatic"), @tr("Page by page"), @tr("Scrolling")];
+                            current: SettingsUi.mode-images;
+                            selected(i) => { SettingsUi.set-choice(SettingKey.mode-images, i); }
+                        }
+                    }
+                    SettingRow {
+                        title: @tr("Page turn");
+                        Segmented {
+                            label: @tr("Page turn");
+                            options: [@tr("Curl"), @tr("Slide"), @tr("None")];
+                            current: SettingsUi.transition;
+                            selected(i) => { SettingsUi.set-choice(SettingKey.transition, i); }
+                        }
+                    }
+                    SettingRow {
+                        title: @tr("Reading direction");
+                        Segmented {
+                            label: @tr("Reading direction");
+                            options: [@tr("Left to right"), @tr("Right to left")];
+                            current: SettingsUi.direction;
+                            selected(i) => { SettingsUi.set-choice(SettingKey.direction, i); }
+                        }
+                    }
+                    SettingRow {
+                        title: @tr("Fit in page by page mode");
+                        Segmented {
+                            label: @tr("Fit in page by page mode");
+                            options: [@tr("Whole page"), @tr("Width")];
+                            current: SettingsUi.fit;
+                            selected(i) => { SettingsUi.set-choice(SettingKey.fit, i); }
+                        }
+                    }
+                    SwitchRow {
+                        title: @tr("Tap the sides to turn pages");
+                        checked: SettingsUi.tap-zones;
+                        toggled(on) => { SettingsUi.set-switch(SettingKey.tap-zones, on); }
+                    }
+                    SettingRow {
+                        title: @tr("Page width in scrolling mode");
+                        value: @tr("{} px", round(SettingsUi.scroll-max-width));
+                        Slider {
+                            width: 280px;
+                            minimum: 480;
+                            maximum: 2000;
+                            step: 20;
+                            value: SettingsUi.scroll-max-width;
+                            label: @tr("Page width in scrolling mode");
+                            released(v) => { SettingsUi.set-number(SettingKey.scroll-max-width, v); }
+                        }
+                    }
+                    SettingRow {
+                        title: @tr("Dimming");
+                        value: @tr("{}%", round(SettingsUi.dimmer * 100));
+                        Slider {
+                            width: 280px;
+                            minimum: 0;
+                            maximum: 0.8;
+                            step: 0.05;
+                            value: SettingsUi.dimmer;
+                            label: @tr("Dimming");
+                            released(v) => { SettingsUi.set-number(SettingKey.dimmer, v); }
+                        }
+                    }
+
+                    Section { title: @tr("PDF"); }
+                    SwitchRow {
+                        title: @tr("Invert pages in the dark theme");
+                        checked: SettingsUi.pdf-invert;
+                        toggled(on) => { SettingsUi.set-switch(SettingKey.pdf-invert, on); }
+                    }
+
+                    Section { title: @tr("EPUB"); }
+                    SettingRow {
+                        title: @tr("Font");
+                        Segmented {
+                            label: @tr("Font");
+                            options: ["Literata", @tr("Serif"), @tr("Sans serif")];
+                            current: SettingsUi.epub-font;
+                            selected(i) => { SettingsUi.set-choice(SettingKey.epub-font, i); }
+                        }
+                    }
+                    SettingRow {
+                        title: @tr("Text size");
+                        value: @tr("{} px", round(SettingsUi.epub-font-size));
+                        Slider {
+                            width: 280px;
+                            minimum: 12;
+                            maximum: 32;
+                            step: 1;
+                            value: SettingsUi.epub-font-size;
+                            label: @tr("Text size");
+                            released(v) => { SettingsUi.set-number(SettingKey.epub-font-size, v); }
+                        }
+                    }
+                    SettingRow {
+                        title: @tr("Line spacing");
+                        value: round(SettingsUi.epub-line-height * 10) / 10;
+                        Slider {
+                            width: 280px;
+                            minimum: 1.2;
+                            maximum: 2;
+                            step: 0.1;
+                            value: SettingsUi.epub-line-height;
+                            label: @tr("Line spacing");
+                            released(v) => { SettingsUi.set-number(SettingKey.epub-line-height, v); }
+                        }
+                    }
+                    SettingRow {
+                        title: @tr("Margins");
+                        value: @tr("{} px", round(SettingsUi.epub-margin));
+                        Slider {
+                            width: 280px;
+                            minimum: 8;
+                            maximum: 64;
+                            step: 4;
+                            value: SettingsUi.epub-margin;
+                            label: @tr("Margins");
+                            released(v) => { SettingsUi.set-number(SettingKey.epub-margin, v); }
+                        }
+                    }
+                    SwitchRow {
+                        title: @tr("Justify text");
+                        checked: SettingsUi.epub-justify;
+                        toggled(on) => { SettingsUi.set-switch(SettingKey.epub-justify, on); }
+                    }
+
+                    Section { title: @tr("Library"); }
+                    for folder[index] in SettingsUi.folders: HorizontalLayout {
+                        ListRow {
+                            icon: @image-url("icons/folder.svg");
+                            title: folder;
+                            clickable: false;
+                        }
+                        IconButton {
+                            icon: @image-url("icons/trash.svg");
+                            label: @tr("Stop watching this folder");
+                            clicked => { SettingsUi.remove-folder(index); }
+                        }
+                    }
+                    if SettingsUi.folders.length == 0: HorizontalLayout {
+                        padding-left: Theme.space-l;
+                        padding-right: Theme.space-l;
+                        Text {
+                            text: @tr("No watched folder. Add one from the file browser.");
+                            font-size: Theme.text-s;
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: Theme.space-s;
+                        padding-top: Theme.space-s;
+                        spacing: Theme.space-s;
+                        alignment: start;
+                        TextButton {
+                            text: @tr("Scan again");
+                            clicked => { SettingsUi.rescan(); }
+                        }
+                        TextButton {
+                            text: @tr("Clear the cover cache");
+                            clicked => { SettingsUi.clear-covers(); }
+                        }
+                    }
+
+                    Section { title: @tr("About"); }
+                    ListRow {
+                        icon: @image-url("icons/info.svg");
+                        title: @tr("About e-reader");
+                        clicked => { SettingsUi.open-about(); }
                     }
                 }
             }

@@ -1,6 +1,7 @@
 //! Global state, Slint callback wiring and navigation between screens.
 
 mod books;
+mod panels;
 mod reading;
 mod store;
 
@@ -8,11 +9,12 @@ use crate::browser_ui::Browser;
 use crate::library_ui::LibraryView;
 use crate::platform::{self, Dirs};
 use crate::reader::Reader;
-use crate::{AppUi, AppWindow, Notice, Screen, SettingsUi, Theme, ThemeChoice};
+use crate::{AppUi, AppWindow, Notice, Panel, Screen, Theme, ThemeChoice};
 use anyhow::Result;
 use e_reader_core::document::OpenContext;
+use e_reader_core::document::OutlineItem;
 use e_reader_core::library::Library;
-use e_reader_core::settings::{Language, Settings, ThemeSetting};
+use e_reader_core::settings::{Settings, ThemeSetting};
 use e_reader_core::storage;
 use e_reader_core::view::tiles::TileKey;
 use e_reader_core::worker::{Worker, WorkerEvent};
@@ -88,6 +90,8 @@ pub struct App {
     library_timer: slint::Timer,
     library_view: RefCell<LibraryView>,
     browser: RefCell<Browser>,
+    outline: RefCell<Vec<OutlineItem>>,
+    search: RefCell<panels::SearchState>,
 }
 
 pub fn run(launch: Launch) -> Result<()> {
@@ -194,6 +198,8 @@ impl App {
             library_timer: slint::Timer::default(),
             library_view: RefCell::new(LibraryView::new(window, dirs.covers())),
             browser: RefCell::new(Browser::new(window)),
+            outline: RefCell::new(Vec::new()),
+            search: RefCell::new(panels::SearchState::default()),
             dirs,
         });
         APP.with(|slot| *slot.borrow_mut() = Rc::downgrade(&app));
@@ -228,41 +234,11 @@ impl App {
             }
         });
 
-        let settings = window.global::<SettingsUi>();
-        let weak = Rc::downgrade(self);
-        settings.on_close(move || {
-            if let Some(app) = weak.upgrade() {
-                app.navigate(Screen::Library);
-            }
-        });
-        let weak = Rc::downgrade(self);
-        settings.on_set_language(move |index| {
-            if let Some(app) = weak.upgrade() {
-                app.update_settings(|s| {
-                    s.language = match index {
-                        1 => Language::En,
-                        2 => Language::Fr,
-                        _ => Language::System,
-                    }
-                });
-            }
-        });
-        let weak = Rc::downgrade(self);
-        settings.on_set_theme(move |index| {
-            if let Some(app) = weak.upgrade() {
-                app.update_settings(|s| {
-                    s.theme = match index {
-                        1 => ThemeSetting::Light,
-                        2 => ThemeSetting::Sepia,
-                        3 => ThemeSetting::Dark,
-                        _ => ThemeSetting::System,
-                    }
-                });
-            }
-        });
         self.wire_reader(window);
         self.wire_library(window);
         self.wire_browser(window);
+        self.wire_settings(window);
+        self.wire_panels(window);
     }
 
     pub fn settings(&self) -> Settings {
@@ -339,20 +315,13 @@ impl App {
     fn apply_settings(&self) {
         let Some(window) = self.window() else { return };
         let settings = self.settings.borrow();
-        let (theme, theme_index) = match settings.theme {
-            ThemeSetting::System => (ThemeChoice::System, 0),
-            ThemeSetting::Light => (ThemeChoice::Light, 1),
-            ThemeSetting::Sepia => (ThemeChoice::Sepia, 2),
-            ThemeSetting::Dark => (ThemeChoice::Dark, 3),
-        };
-        window.global::<Theme>().set_choice(theme);
-        let ui = window.global::<SettingsUi>();
-        ui.set_theme(theme_index);
-        ui.set_language(match settings.language {
-            Language::System => 0,
-            Language::En => 1,
-            Language::Fr => 2,
+        window.global::<Theme>().set_choice(match settings.theme {
+            ThemeSetting::System => ThemeChoice::System,
+            ThemeSetting::Light => ThemeChoice::Light,
+            ThemeSetting::Sepia => ThemeChoice::Sepia,
+            ThemeSetting::Dark => ThemeChoice::Dark,
         });
+        crate::settings_ui::show(&window, &settings);
         let locale = sys_locale::get_locale();
         let language = settings.language.resolve(locale.as_deref());
         if let Err(err) = slint::select_bundled_translation(language) {
@@ -372,6 +341,10 @@ impl App {
         let Some(window) = self.window() else { return };
         match window.global::<AppUi>().get_screen() {
             Screen::Reader => {
+                if self.panel() != Panel::None {
+                    self.close_panel();
+                    return;
+                }
                 if self.reader.borrow_mut().hide_overlay() {
                     return;
                 }
@@ -390,6 +363,7 @@ impl App {
                     let _ = slint::quit_event_loop();
                 }
             }
+            Screen::About => self.navigate(Screen::Settings),
             _ => self.navigate(Screen::Library),
         }
     }
@@ -421,6 +395,21 @@ impl App {
             }
             UiEvent::Core(WorkerEvent::BookProbed { path, result }) => {
                 self.book_probed(path, result)
+            }
+            UiEvent::Core(WorkerEvent::OutlineReady { epoch, items }) => {
+                self.outline_ready(epoch, items)
+            }
+            UiEvent::Core(WorkerEvent::SearchProgress {
+                epoch,
+                id,
+                hits,
+                done,
+                ..
+            }) => {
+                self.search_progress(epoch, id, hits, done);
+            }
+            UiEvent::Core(WorkerEvent::HighlightsReady { epoch, page, rects }) => {
+                self.reader.borrow_mut().set_highlights(epoch, page, rects);
             }
             #[cfg(feature = "devtools")]
             UiEvent::Core(WorkerEvent::JobDone { result, .. }) => {

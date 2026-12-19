@@ -6,15 +6,18 @@ mod ui;
 pub use ui::nav_key;
 
 use crate::models::sync;
-use crate::{PageRectData, PointerPhase, ReaderStatus, ReaderUi, TileData, TurnKind};
+use crate::{
+    HighlightData, PageRectData, PointerPhase, ReaderStatus, ReaderUi, TileData, TurnKind,
+};
 use e_reader_core::cache::{LruCache, budgets};
 use e_reader_core::document::{DocInfo, ErrorCode};
-use e_reader_core::geometry::{PageSize, RectF};
+use e_reader_core::geometry::{PageSize, RectF, RectNorm};
 use e_reader_core::settings::{Direction, Fit, ReadingMode, Settings};
 use e_reader_core::view::tiles::TileKey;
 use e_reader_core::view::{Anchor, NavKey, ReaderView, Signal};
 use e_reader_core::worker::Worker;
 use slint::{Image, VecModel};
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -78,6 +81,9 @@ pub struct Reader {
     scale: f32,
     overlay: bool,
     models: Models,
+    /// Search matches by page, and the hit opened last (page, fraction).
+    highlights: HashMap<usize, Vec<RectNorm>>,
+    current_hit: Option<(usize, f32)>,
 }
 
 struct Models {
@@ -86,6 +92,7 @@ struct Models {
     old_tiles: Rc<VecModel<TileData>>,
     under_pages: Rc<VecModel<PageRectData>>,
     under_tiles: Rc<VecModel<TileData>>,
+    highlights: Rc<VecModel<HighlightData>>,
 }
 
 /// What the application must do after an input.
@@ -104,6 +111,7 @@ impl Reader {
             old_tiles: Rc::new(VecModel::default()),
             under_pages: Rc::new(VecModel::default()),
             under_tiles: Rc::new(VecModel::default()),
+            highlights: Rc::new(VecModel::default()),
         };
         let ui = window.global::<ReaderUi>();
         ui.set_pages(models.pages.clone().into());
@@ -111,6 +119,7 @@ impl Reader {
         ui.set_old_tiles(models.old_tiles.clone().into());
         ui.set_under_pages(models.under_pages.clone().into());
         ui.set_under_tiles(models.under_tiles.clone().into());
+        ui.set_highlights(models.highlights.clone().into());
         Reader {
             ui: window.as_weak(),
             session: None,
@@ -119,6 +128,8 @@ impl Reader {
             scale: window.window().scale_factor(),
             overlay: false,
             models,
+            highlights: HashMap::new(),
+            current_hit: None,
         }
     }
 
@@ -168,6 +179,8 @@ impl Reader {
             worker.close();
         }
         self.tiles.clear();
+        self.highlights.clear();
+        self.current_hit = None;
         self.clear_models();
     }
 
@@ -177,6 +190,7 @@ impl Reader {
         self.models.old_tiles.set_vec(Vec::new());
         self.models.under_pages.set_vec(Vec::new());
         self.models.under_tiles.set_vec(Vec::new());
+        self.models.highlights.set_vec(Vec::new());
         self.with_ui(|ui| ui.set_turn(TurnKind::None));
     }
 
@@ -186,6 +200,100 @@ impl Reader {
             (f64::from(self.area.0) * s).round().max(1.0) as u32,
             (f64::from(self.area.1) * s).round().max(1.0) as u32,
         )
+    }
+
+    /// Opens the same document again with a password; it is never stored.
+    pub fn reopen_with_password(&mut self, worker: &Worker, password: String) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        session.epoch = worker.open(session.path.clone(), Some(password));
+        session.view = None;
+        session.info = None;
+        session.arrived.clear();
+        self.with_ui(|ui| ui.set_status(ReaderStatus::Loading));
+    }
+
+    pub fn epoch(&self) -> Option<u64> {
+        self.session.as_ref().map(|s| s.epoch)
+    }
+
+    /// Pages on screen, for the highlights to find.
+    pub fn visible_pages(&self) -> Vec<usize> {
+        self.view().map_or_else(Vec::new, |view| {
+            view.display(Instant::now())
+                .main
+                .iter()
+                .map(|p| p.placed.page)
+                .collect()
+        })
+    }
+
+    pub fn set_highlights(&mut self, epoch: u64, page: usize, rects: Vec<RectNorm>) {
+        if self.epoch() == Some(epoch) {
+            self.highlights.insert(page, rects);
+            self.refresh(Instant::now());
+        }
+    }
+
+    pub fn clear_highlights(&mut self) {
+        self.highlights.clear();
+        self.current_hit = None;
+        self.refresh(Instant::now());
+    }
+
+    pub fn has_highlights(&self, page: usize) -> bool {
+        self.highlights.contains_key(&page)
+    }
+
+    /// Jumps to `anchor` and marks the match there as the current one.
+    pub fn go_to(&mut self, anchor: Anchor, hit: bool) {
+        if hit && let Anchor::Fixed { page, frac } = anchor {
+            self.current_hit = Some((page as usize, frac));
+        }
+        if let Some(view) = self.view_mut() {
+            let anchor = match anchor {
+                // Shows the line a little below the top edge.
+                Anchor::Fixed { page, frac } if hit => Anchor::Fixed {
+                    page,
+                    frac: (frac - 0.05).max(0.0),
+                },
+                other => other,
+            };
+            if view.config().mode == ReadingMode::Paged {
+                if let Anchor::Fixed { page, .. } = anchor {
+                    view.goto(page as usize);
+                }
+            } else {
+                view.restore(anchor);
+            }
+        }
+        self.refresh(Instant::now());
+    }
+
+    /// Reading direction and fit chosen for this book in the quick settings.
+    pub fn set_book_layout(
+        &mut self,
+        direction: Option<Direction>,
+        fit: Option<Fit>,
+        settings: &Settings,
+        tone: PageTone,
+    ) {
+        if let Some(session) = self.session.as_mut() {
+            if direction.is_some() {
+                session.book.direction = direction;
+            }
+            if fit.is_some() {
+                session.book.fit = fit;
+            }
+        }
+        self.apply_settings(settings, tone);
+    }
+
+    pub fn book_layout(&self) -> (Option<Direction>, Option<Fit>) {
+        self.session
+            .as_ref()
+            .map_or((None, None), |s| (s.book.direction, s.book.fit))
     }
 
     pub fn opened(
@@ -578,6 +686,8 @@ impl Reader {
         sync(&self.models.old_tiles, old_tiles);
         sync(&self.models.under_pages, under_pages);
         sync(&self.models.under_tiles, under_tiles);
+        let marks = highlight_rows(&display, &self.highlights, self.current_hit, scale);
+        sync(&self.models.highlights, marks);
         self.with_ui(|ui| {
             ui.set_page(page);
             ui.set_page_count(count);
@@ -585,4 +695,49 @@ impl Reader {
             set_turn(&ui, &display, scale);
         });
     }
+}
+
+/// Highlights of the pages on screen, in logical pixels of the reading area.
+fn highlight_rows(
+    display: &e_reader_core::view::Display,
+    highlights: &HashMap<usize, Vec<RectNorm>>,
+    current: Option<(usize, f32)>,
+    scale: f32,
+) -> Vec<HighlightData> {
+    let mut rows = Vec::new();
+    for page in &display.main {
+        let Some(rects) = highlights.get(&page.placed.page) else {
+            continue;
+        };
+        let r = page.placed.rect;
+        // The current match is the one nearest to the opened hit.
+        let nearest = current
+            .filter(|c| c.0 == page.placed.page)
+            .and_then(|(_, frac)| {
+                rects
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| (a.1.y0 - frac).abs().total_cmp(&(b.1.y0 - frac).abs()))
+                    .map(|(i, _)| i)
+            });
+        for (i, n) in rects.iter().enumerate() {
+            let x = r.x + f64::from(n.x0) * r.width;
+            let y = r.y + f64::from(n.y0) * r.height;
+            let rect = RectF::new(
+                x,
+                y,
+                f64::from(n.x1 - n.x0) * r.width,
+                f64::from(n.y1 - n.y0) * r.height,
+            );
+            let data = page_data(&rect, scale);
+            rows.push(HighlightData {
+                x: data.x,
+                y: data.y,
+                width: data.width,
+                height: data.height,
+                current: nearest == Some(i),
+            });
+        }
+    }
+    rows
 }

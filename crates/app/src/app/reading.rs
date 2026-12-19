@@ -3,7 +3,8 @@
 
 use super::App;
 use crate::reader::{BookState, PageTone, Reaction, nav_key};
-use crate::{AppWindow, Notice, ReaderUi, Screen, Theme, ThemeKind};
+use crate::{AppWindow, Notice, Panel, ReaderUi, Screen, Theme, ThemeKind};
+use e_reader_core::document::ErrorCode;
 use e_reader_core::library;
 use e_reader_core::worker::WorkerEvent;
 use slint::ComponentHandle;
@@ -202,6 +203,18 @@ impl App {
             self.toggle_mode();
             return true;
         }
+        if !ctrl && text.eq_ignore_ascii_case("t") {
+            self.open_panel(Panel::Contents);
+            return true;
+        }
+        if ctrl && text.eq_ignore_ascii_case("f") {
+            self.open_panel(Panel::Search);
+            return true;
+        }
+        if ctrl && text.eq_ignore_ascii_case("b") {
+            self.toggle_bookmark_key();
+            return true;
+        }
         let Some(key) = nav_key(text, ctrl, shift) else {
             return false;
         };
@@ -223,6 +236,14 @@ impl App {
         self.schedule_reader_poll();
         if self.track_position() {
             self.schedule_library_save();
+            self.show_bookmarks();
+            self.request_highlights();
+        }
+    }
+
+    fn toggle_bookmark_key(self: &Rc<Self>) {
+        if let Some(window) = self.window() {
+            window.global::<ReaderUi>().invoke_toggle_bookmark();
         }
     }
 
@@ -272,7 +293,15 @@ impl App {
                 self.reader.borrow_mut().request_tiles(&self.worker);
             }
             WorkerEvent::OpenFailed { epoch, error } => {
-                self.reader.borrow_mut().open_failed(epoch, error);
+                if matches!(
+                    error,
+                    ErrorCode::PasswordRequired | ErrorCode::PasswordIncorrect
+                ) && self.reader.borrow().epoch() == Some(epoch)
+                {
+                    self.ask_password(error);
+                } else {
+                    self.reader.borrow_mut().open_failed(epoch, error);
+                }
             }
             WorkerEvent::PageSizesChanged { epoch, sizes } => {
                 self.reader

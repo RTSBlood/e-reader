@@ -83,6 +83,13 @@ impl LibraryView {
         self.regenerated.insert(id.to_string())
     }
 
+    /// Forgets every decoded cover, after the cover files were deleted.
+    pub fn forget_all_covers(&mut self) {
+        self.covers.clear();
+        self.requested.clear();
+        self.regenerated.clear();
+    }
+
     /// Forgets the cover of a book, for example after it was probed again.
     pub fn forget_cover(&mut self, id: &str) {
         self.covers.remove(&id.to_string());

@@ -37,6 +37,10 @@ pub struct Options {
     pub scroll_test: Option<f64>,
     /// Shows the reader overlay.
     pub overlay: bool,
+    /// Opens a panel of the reader.
+    pub panel: Option<crate::Panel>,
+    /// Runs a search in the reader.
+    pub search: Option<String>,
     /// Generates the demonstration documents in the data folder and adds them.
     pub seed_demo: bool,
     /// Adds a folder to the library, as the file browser would.
@@ -103,6 +107,15 @@ impl Options {
                 "--page" => options.page = Some(value.parse()?),
                 "--scroll-test" => options.scroll_test = Some(value.parse()?),
                 "--add-folder" => options.add_folder = Some(PathBuf::from(value)),
+                "--search" => options.search = Some(value),
+                "--panel" => {
+                    options.panel = Some(match value.as_str() {
+                        "toc" => crate::Panel::Contents,
+                        "search" => crate::Panel::Search,
+                        "quick" => crate::Panel::Quick,
+                        _ => bail!("unknown panel `{value}`"),
+                    })
+                }
                 "--zoom" => options.zoom = Some(value.parse()?),
                 "--mode" => {
                     options.mode = Some(match value.as_str() {
@@ -193,6 +206,8 @@ pub fn install(app: &Rc<App>, options: &Options) -> Result<()> {
             zoom: options.zoom,
             turn: options.turn.map(|t| t.1),
             overlay: options.overlay,
+            panel: options.panel,
+            search: options.search.clone(),
         };
         snapshot_when_ready(app, path.clone(), setup);
     }
@@ -200,16 +215,18 @@ pub fn install(app: &Rc<App>, options: &Options) -> Result<()> {
 }
 
 /// Reader state to reach before the snapshot, once the document is open.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ReaderSetup {
     page: Option<usize>,
     zoom: Option<f64>,
     turn: Option<f64>,
     overlay: bool,
+    panel: Option<crate::Panel>,
+    search: Option<String>,
 }
 
 /// Applies `setup` once the reader shows the document; returns whether done.
-fn apply_setup(app: &Rc<App>, setup: ReaderSetup) -> bool {
+fn apply_setup(app: &Rc<App>, setup: &ReaderSetup) -> bool {
     let mut reader = app.reader().borrow_mut();
     if !reader.is_open() {
         return true;
@@ -231,6 +248,13 @@ fn apply_setup(app: &Rc<App>, setup: ReaderSetup) -> bool {
     }
     drop(reader);
     app.after_reader_input(crate::reader::Reaction::default());
+    if let Some(panel) = setup.panel {
+        app.open_panel(panel);
+    }
+    if let Some(query) = &setup.search {
+        app.open_panel(crate::Panel::Search);
+        app.run_search(query.clone());
+    }
     true
 }
 
@@ -383,7 +407,7 @@ fn snapshot_when_ready(app: &Rc<App>, path: PathBuf, setup: ReaderSetup) {
         Duration::from_millis(50),
         move || {
             let Some(app) = weak.upgrade() else { return };
-            if let Some(setup) = pending_setup {
+            if let Some(setup) = &pending_setup {
                 if apply_setup(&app, setup) {
                     pending_setup = None;
                 } else if start.elapsed() < SNAPSHOT_TIMEOUT {
