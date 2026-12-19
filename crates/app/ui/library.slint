@@ -157,7 +157,8 @@ component Card inherits Rectangle {
             color: root.book.missing ? Theme.text-secondary : Theme.text;
             wrap: word-wrap;
             overflow: elide;
-            height: 36px;
+            // Two lines of this font, whatever the platform's font is.
+            height: 2 * (self.font-metrics.ascent - self.font-metrics.descent) + 2px;
             vertical-alignment: top;
         }
         if root.book.missing: Text {
@@ -216,6 +217,7 @@ component ResumeCard inherits Rectangle {
         VerticalLayout {
             alignment: center;
             spacing: Theme.space-xs;
+            horizontal-stretch: 1;
             Text {
                 text: @tr("Continue reading");
                 font-size: Theme.text-xs;
@@ -240,6 +242,7 @@ component ResumeCard inherits Rectangle {
             TextButton {
                 text: @tr("Continue");
                 primary: true;
+                fit-text: true;
                 clicked => { LibraryUi.resume(); }
             }
         }

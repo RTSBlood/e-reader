@@ -36,10 +36,12 @@ export component TextButton inherits Rectangle {
     in property <string> text;
     in property <bool> primary;
     in property <bool> enabled: true;
+    // Never shorten the label, even when space runs out.
+    in property <bool> fit-text;
     callback clicked();
 
     min-height: Theme.touch;
-    min-width: Theme.touch;
+    min-width: fit-text ? caption.preferred-width + 2 * Theme.space-l : Theme.touch;
     horizontal-stretch: 0;
     border-radius: Theme.radius-s;
     background: primary ? (touch.pressed ? Theme.accent.darker(20%) : Theme.accent)
@@ -53,7 +55,7 @@ export component TextButton inherits Rectangle {
     HorizontalLayout {
         padding-left: Theme.space-l;
         padding-right: Theme.space-l;
-        Text {
+        caption := Text {
             text: root.text;
             font-size: Theme.text-s;
             font-weight: 600;
@@ -338,6 +340,8 @@ export component TextField inherits Rectangle {
 
     if root.text == "" && root.placeholder != "": Text {
         x: Theme.space-m;
+        width: parent.width - 2 * Theme.space-m;
+        overflow: elide;
         text: root.placeholder;
         font-size: Theme.text-m;
         color: Theme.text-secondary;

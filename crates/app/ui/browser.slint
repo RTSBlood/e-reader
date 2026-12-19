@@ -82,6 +82,7 @@ component Chip inherits Rectangle {
 }
 
 export component BrowserScreen inherits Rectangle {
+    property <bool> narrow: self.width < 600px;
     background: Theme.bg;
 
     VerticalLayout {
@@ -159,19 +160,32 @@ export component BrowserScreen inherits Rectangle {
         Rectangle {
             height: bottom.preferred-height;
             background: Theme.surface;
-            bottom := HorizontalLayout {
+            // On a phone the two actions do not fit side by side: stack them.
+            bottom := VerticalLayout {
                 padding: Theme.space-s;
                 padding-left: Theme.space-l;
                 spacing: Theme.space-s;
-                alignment: end;
-                if BrowserUi.has-images: TextButton {
+                if root.narrow && BrowserUi.has-images: TextButton {
                     text: @tr("Open this folder as an image book");
                     clicked => { BrowserUi.open-folder-as-book(); }
                 }
-                TextButton {
+                if root.narrow: TextButton {
                     text: @tr("Add this folder to the library");
                     primary: true;
                     clicked => { BrowserUi.add-folder(); }
+                }
+                if !root.narrow: HorizontalLayout {
+                    spacing: Theme.space-s;
+                    alignment: end;
+                    if BrowserUi.has-images: TextButton {
+                        text: @tr("Open this folder as an image book");
+                        clicked => { BrowserUi.open-folder-as-book(); }
+                    }
+                    TextButton {
+                        text: @tr("Add this folder to the library");
+                        primary: true;
+                        clicked => { BrowserUi.add-folder(); }
+                    }
                 }
             }
         }
