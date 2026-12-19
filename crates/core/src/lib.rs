@@ -4,4 +4,13 @@
 //! tested without a window lives here.
 #![forbid(unsafe_code)]
 
+pub mod cache;
+pub mod document;
+pub mod filters;
+pub mod fingerprint;
+pub mod geometry;
+pub mod natural_sort;
 pub mod settings;
+#[cfg(feature = "testkit")]
+pub mod testkit;
+pub mod view;

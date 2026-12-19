@@ -12,7 +12,16 @@ publish.workspace = true
 testkit = []
 
 [dependencies]
+fast_image_resize = "6.2.0"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+log = "0.4.35"
+pdfium-render = { version = "0.9.7", default-features = false, features = ["pdfium_latest", "thread_safe"] }
 serde = { version = "1.0.230", features = ["derive"] }
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
+e-reader-core = { path = ".", features = ["testkit"] }
 serde_json = "1.0.157"
+tempfile = "3.27.0"

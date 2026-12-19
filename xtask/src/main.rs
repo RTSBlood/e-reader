@@ -1,5 +1,6 @@
 //! Development tasks of e-reader, run with `cargo xtask <command>`.
 
+mod demo;
 mod icons;
 mod pdfium;
 mod privacy;
@@ -15,7 +16,8 @@ commands:
   privacy                fail if tracked files or commits leak personal data
   fetch-pdfium [--target host|windows-x64|linux-x64|android|all]
                          download the pinned PDFium build into vendor/pdfium/
-  icons                  regenerate the Windows icon from its SVG source";
+  icons                  regenerate the Windows icon from its SVG source
+  demo-files             generate the synthetic documents into target/demo/";
 
 fn main() {
     if let Err(err) = run() {
@@ -35,6 +37,7 @@ fn run() -> Result<()> {
         "ci" => ci(&root),
         "privacy" => privacy::run(&root),
         "icons" => icons::run(&root),
+        "demo-files" => demo::run(&root),
         "fetch-pdfium" => pdfium::fetch(&root, util::option(rest, "--target")?.unwrap_or("host")),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");

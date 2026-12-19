@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+e-reader-core = { version = "0.1.0", path = "../crates/core", features = ["testkit"] }
 flate2 = "1.1.11"
 ico = "0.6.0"
 resvg = { version = "0.51.0", default-features = false }
