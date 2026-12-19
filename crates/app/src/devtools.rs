@@ -269,12 +269,14 @@ pub struct SeededDemo(pub Vec<PathBuf>);
 
 impl Job for SeedDemo {
     fn run(&mut self, state: &mut DocState, _: Instant, emit: &dyn Fn(WorkerEvent)) -> Progress {
-        let books = if self.dir.join("Demo webtoon").is_dir() {
-            Ok(vec![
-                self.dir.join("Demo document.pdf"),
-                self.dir.join("Demo comic.cbz"),
-                self.dir.join("Demo webtoon"),
-            ])
+        let names = [
+            "Demo document.pdf",
+            "Demo comic.cbz",
+            "Demo webtoon",
+            "Demo book.epub",
+        ];
+        let books = if self.dir.join(names[3]).is_file() {
+            Ok(names.map(|n| self.dir.join(n)).to_vec())
         } else {
             state
                 .ctx

@@ -10,7 +10,10 @@ use e_reader_core::worker::WorkerEvent;
 use slint::ComponentHandle;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Stable time before a resized reflowable book is laid out again.
+const LAYOUT_DELAY: Duration = Duration::from_millis(150);
 
 impl App {
     pub(super) fn wire_reader(self: &Rc<Self>, window: &AppWindow) {
@@ -21,6 +24,14 @@ impl App {
                 let scale = app.window().map_or(1.0, |w| w.window().scale_factor());
                 app.reader.borrow_mut().resized(w, h, scale);
                 app.after_reader_input(Reaction::default());
+                // A reflowable book is laid out again once the size is stable.
+                let weak = Rc::downgrade(&app);
+                app.layout_timer
+                    .start(slint::TimerMode::SingleShot, LAYOUT_DELAY, move || {
+                        if let Some(app) = weak.upgrade() {
+                            app.request_layout();
+                        }
+                    });
             }
         });
         let weak = Rc::downgrade(self);
@@ -89,6 +100,17 @@ impl App {
         let tone = self.tone();
         self.reader.borrow_mut().apply_settings(&settings, tone);
         self.reader.borrow_mut().request_tiles(&self.worker);
+        self.request_layout();
+    }
+
+    /// Asks for a new layout of a reflowable book when the area or the settings changed.
+    pub(super) fn request_layout(&self) {
+        let settings = self.settings();
+        let wanted = self.reader.borrow().wanted_layout(&settings);
+        if let Some(params) = wanted {
+            let epoch = self.worker.relayout(params.clone());
+            self.reader.borrow_mut().layout_requested(epoch, params);
+        }
     }
 
     /// Opens a book of the library.
@@ -174,6 +196,7 @@ impl App {
         let settings = self.settings();
         let tone = self.tone();
         self.reader.borrow_mut().toggle_mode(&settings, tone);
+        self.request_layout();
         // The mode chosen here belongs to this book.
         let mode = self.reader.borrow().mode();
         if let Some(id) = self.reading.borrow().clone()
@@ -287,10 +310,33 @@ impl App {
         let tone = self.tone();
         match event {
             WorkerEvent::Opened { epoch, info, sizes } => {
+                let can_search = info.caps.search;
                 self.reader
                     .borrow_mut()
                     .opened(epoch, info, sizes, &settings, tone);
                 self.reader.borrow_mut().request_tiles(&self.worker);
+                self.outline.borrow_mut().clear();
+                if let Some(window) = self.window() {
+                    window.global::<ReaderUi>().set_can_search(can_search);
+                }
+                self.request_layout();
+                self.show_bookmarks();
+            }
+            WorkerEvent::LayoutProgress { epoch, done } => {
+                self.reader.borrow_mut().layout_progress(epoch, done)
+            }
+            WorkerEvent::LayoutReady {
+                epoch,
+                sizes,
+                starts,
+                lengths,
+            } => {
+                let map = e_reader_core::view::ReflowMap { starts, lengths };
+                self.reader
+                    .borrow_mut()
+                    .layout_ready(epoch, sizes, map, &settings, tone);
+                self.reader.borrow_mut().request_tiles(&self.worker);
+                self.show_bookmarks();
             }
             WorkerEvent::OpenFailed { epoch, error } => {
                 if matches!(
@@ -308,6 +354,9 @@ impl App {
                     .borrow_mut()
                     .sizes_changed(epoch, &sizes, &settings, tone);
                 self.reader.borrow_mut().request_tiles(&self.worker);
+            }
+            WorkerEvent::OpenProgress { epoch, done } => {
+                self.reader.borrow_mut().open_progress(epoch, done)
             }
             WorkerEvent::TileFailed { key, error } => {
                 log::debug!("tile of page {} failed: {error:?}", key.page);

@@ -1,0 +1,41 @@
+// Asks for access to the files of the device (Android).
+import { Theme } from "theme.slint";
+import { TextButton } from "widgets.slint";
+import { AppUi } from "app.slint";
+
+export component PermissionScreen inherits Rectangle {
+    background: Theme.bg;
+    VerticalLayout {
+        alignment: center;
+        padding: Theme.space-xl;
+        spacing: Theme.space-l;
+        Image {
+            source: @image-url("icons/folder-open.svg");
+            height: 56px;
+            colorize: Theme.accent;
+        }
+        Text {
+            text: @tr("Access to your files");
+            font-size: Theme.text-l;
+            font-weight: 600;
+            color: Theme.text;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        Text {
+            text: @tr("e-reader opens your books where they are on this device. Android asks you to allow access to all files; e-reader only reads them and never sends anything over the network.");
+            font-size: Theme.text-s;
+            color: Theme.text-secondary;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: center;
+            TextButton {
+                text: @tr("Allow access");
+                primary: true;
+                clicked => { AppUi.request-access(); }
+            }
+        }
+    }
+}

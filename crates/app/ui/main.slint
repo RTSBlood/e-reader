@@ -9,6 +9,7 @@ import { AboutScreen, AboutUi } from "about.slint";
 import { PanelsUi, Panel, OutlineRow, BookmarkRow, SearchRow } from "reader-panels.slint";
 import { ReaderScreen, ReaderUi, PageRectData, TileData, HighlightData, TurnKind, ReaderStatus, PointerPhase } from "reader.slint";
 import { DocError } from "errors.slint";
+import { PermissionScreen } from "permission.slint";
 
 export { Theme, ThemeChoice, ThemeKind, AppUi, Screen, Notice, LibraryUi, BookCard, BookFormat, BookInfo, BrowserUi, BrowserEntry, Place, PlaceKind, SettingsUi, SettingKey, AboutUi, PanelsUi, Panel, OutlineRow, BookmarkRow, SearchRow, ReaderUi, PageRectData, TileData, HighlightData, TurnKind, ReaderStatus, PointerPhase, DocError }
 
@@ -49,6 +50,7 @@ export component AppWindow inherits Window {
             if AppUi.screen == Screen.settings: SettingsScreen { }
             if AppUi.screen == Screen.browser: BrowserScreen { }
             if AppUi.screen == Screen.about: AboutScreen { }
+            if AppUi.screen == Screen.permission: PermissionScreen { }
             if AppUi.screen == Screen.reader: reader := ReaderScreen {
                 init => { self.take-focus(); }
             }

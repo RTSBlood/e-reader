@@ -1,6 +1,7 @@
 //! Controller of the reader: links Slint input, the reader view of the core,
 //! the document thread and the tile cache.
 
+mod reflow;
 mod ui;
 
 pub use ui::nav_key;
@@ -10,11 +11,12 @@ use crate::{
     HighlightData, PageRectData, PointerPhase, ReaderStatus, ReaderUi, TileData, TurnKind,
 };
 use e_reader_core::cache::{LruCache, budgets};
+use e_reader_core::document::LayoutParams;
 use e_reader_core::document::{DocInfo, ErrorCode};
 use e_reader_core::geometry::{PageSize, RectF, RectNorm};
 use e_reader_core::settings::{Direction, Fit, ReadingMode, Settings};
 use e_reader_core::view::tiles::TileKey;
-use e_reader_core::view::{Anchor, NavKey, ReaderView, Signal};
+use e_reader_core::view::{Anchor, NavKey, ReaderView, ReflowMap, Signal};
 use e_reader_core::worker::Worker;
 use slint::{Image, VecModel};
 use std::collections::HashMap;
@@ -22,7 +24,8 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
-use ui::{default_mode, page_data, set_turn, tile_data, ui_error, view_config};
+pub(crate) use ui::view_config;
+use ui::{default_mode, page_data, set_turn, tile_data, ui_error};
 
 /// New tiles shown per frame, to spread the cost of texture uploads.
 const TILES_PER_FRAME: usize = 2;
@@ -63,6 +66,9 @@ impl BookState {
 struct Session {
     path: PathBuf,
     book: BookState,
+    /// Reflowable documents: the layout asked for, and where its pages start.
+    layout: Option<LayoutParams>,
+    reflow: Option<ReflowMap>,
     epoch: u64,
     info: Option<DocInfo>,
     view: Option<ReaderView>,
@@ -155,6 +161,8 @@ impl Reader {
         self.session = Some(Session {
             path,
             book,
+            layout: None,
+            reflow: None,
             epoch,
             info: None,
             view: None,
@@ -165,6 +173,7 @@ impl Reader {
         self.overlay = false;
         self.with_ui(|ui| {
             ui.set_status(ReaderStatus::Loading);
+            ui.set_open_progress(0.0);
             ui.set_title(title.into());
             ui.set_page(0);
             ui.set_page_count(0);
@@ -248,6 +257,7 @@ impl Reader {
 
     /// Jumps to `anchor` and marks the match there as the current one.
     pub fn go_to(&mut self, anchor: Anchor, hit: bool) {
+        let anchor = self.to_fixed(anchor);
         if hit && let Anchor::Fixed { page, frac } = anchor {
             self.current_hit = Some((page as usize, frac));
         }
@@ -340,6 +350,10 @@ impl Reader {
     /// Reading position, progress (0 to 1) and page count of the open document.
     pub fn position(&self) -> Option<(Anchor, f32, u32)> {
         let view = self.view()?;
+        if let Some(anchor) = self.reflow_position() {
+            let progress = self.reflow_progress(anchor).unwrap_or(0.0);
+            return Some((anchor, progress, view.page_count() as u32));
+        }
         let anchor = view.anchor();
         let count = view.page_count();
         let progress = match anchor {
@@ -353,6 +367,12 @@ impl Reader {
 
     pub fn mode(&self) -> Option<ReadingMode> {
         self.view().map(|v| v.config().mode)
+    }
+
+    pub fn open_progress(&mut self, epoch: u64, done: f32) {
+        if self.epoch() == Some(epoch) {
+            self.with_ui(|ui| ui.set_open_progress(done));
+        }
     }
 
     pub fn open_failed(&mut self, epoch: u64, error: ErrorCode) {
@@ -431,6 +451,10 @@ impl Reader {
             ReadingMode::Scroll => ReadingMode::Paged,
         };
         session.book.mode = Some(mode);
+        if session.info.as_ref().is_some_and(|i| i.caps.reflowable) {
+            // The new mode needs a new layout, asked for by the application.
+            return;
+        }
         let settings = session.book.apply(settings);
         view.set_config(view_config(info, mode, &settings, tone));
         self.refresh(Instant::now());
@@ -444,6 +468,22 @@ impl Reader {
             view.resize(viewport, f64::from(scale));
         }
         self.refresh(Instant::now());
+    }
+
+    /// Drops every cached tile that is not on screen (low memory).
+    pub fn trim_caches(&mut self) {
+        let Some(view) = self.view() else {
+            self.tiles.clear();
+            return;
+        };
+        let display = view.display(Instant::now());
+        let visible: std::collections::HashSet<TileKey> = display
+            .main
+            .iter()
+            .chain(&display.under)
+            .flat_map(|p| p.tiles.iter().map(|t| t.0))
+            .collect();
+        self.tiles.retain(|key, _| visible.contains(key));
     }
 
     /// Whether the visible pages are fully drawn and nothing moves.
@@ -634,6 +674,11 @@ impl Reader {
     }
 
     fn refresh(&mut self, now: Instant) {
+        let percent = self
+            .reflow_position()
+            .and_then(|anchor| self.reflow_progress(anchor))
+            .map_or(-1, |p| (p * 100.0).round() as i32);
+        self.with_ui(|ui| ui.set_percent(percent));
         let Some(session) = self.session.as_mut() else {
             return;
         };

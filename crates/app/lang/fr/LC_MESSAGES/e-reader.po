@@ -374,3 +374,18 @@ msgid "{n} result"
 msgid_plural "{n} results"
 msgstr[0] "{n} résultat"
 msgstr[1] "{n} résultats"
+
+msgid "Extracting the pages… {}%"
+msgstr "Extraction des pages… {} %"
+
+msgid "Access to your files"
+msgstr "Accès à vos fichiers"
+
+msgid "e-reader opens your books where they are on this device. Android asks you to allow access to all files; e-reader only reads them and never sends anything over the network."
+msgstr "e-reader ouvre vos livres là où ils se trouvent sur cet appareil. Android demande d’autoriser l’accès à tous les fichiers ; e-reader se contente de les lire et n’envoie jamais rien sur le réseau."
+
+msgid "Allow access"
+msgstr "Autoriser l’accès"
+
+msgid "Laying out the pages… {}%"
+msgstr "Mise en page… {} %"

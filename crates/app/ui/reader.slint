@@ -42,6 +42,12 @@ export global ReaderUi {
     in property <bool> overlay;
     in property <bool> scroll-mode;
     in property <float> dimmer;
+    // Progress of a long opening (extraction), 0 when there is none.
+    in property <float> open-progress;
+    // Progress of the pagination of an EPUB, 0 when there is none.
+    in property <float> layout-progress;
+    // Reading progress of an EPUB in percent, -1 for other documents.
+    in property <int> percent: -1;
     in property <bool> can-search;
     in property <bool> bookmarked;
     in property <[HighlightData]> highlights;
@@ -257,7 +263,10 @@ export component ReaderScreen inherits Rectangle {
         padding: Theme.space-xl;
         spacing: Theme.space-m;
         Text {
-            text: ReaderUi.status == ReaderStatus.loading ? @tr("Opening…") : ErrorText.message(ReaderUi.error);
+            text: ReaderUi.status == ReaderStatus.failed ? ErrorText.message(ReaderUi.error)
+                : ReaderUi.open-progress > 0 ? @tr("Extracting the pages… {}%", round(ReaderUi.open-progress * 100))
+                : ReaderUi.layout-progress > 0 ? @tr("Laying out the pages… {}%", round(ReaderUi.layout-progress * 100))
+                : @tr("Opening…");
             font-size: Theme.text-m;
             color: Theme.text;
             horizontal-alignment: center;
@@ -356,13 +365,14 @@ export component ReaderScreen inherits Rectangle {
             }
             Rectangle {
                 horizontal-stretch: 0;
-                min-width: 88px;
+                min-width: max(88px, position-label.preferred-width);
                 accessible-role: button;
                 accessible-label: @tr("Go to page");
                 accessible-action-default => { ReaderUi.open-panel(Panel.go-to); }
-                Text {
+                position-label := Text {
                     width: 100%;
-                    text: (bottom-bar.preview >= 0 ? bottom-bar.preview : ReaderUi.page) + " / " + ReaderUi.page-count;
+                    text: (bottom-bar.preview >= 0 ? bottom-bar.preview : ReaderUi.page) + " / " + ReaderUi.page-count
+                        + (ReaderUi.percent >= 0 ? " · " + @tr("{}%", ReaderUi.percent) : "");
                     font-size: Theme.text-s;
                     color: Theme.text-secondary;
                     horizontal-alignment: right;

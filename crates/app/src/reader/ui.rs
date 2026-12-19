@@ -41,16 +41,19 @@ pub(super) fn default_mode(
     }
 }
 
-pub(super) fn view_config(
+pub(crate) fn view_config(
     info: &DocInfo,
     mode: ReadingMode,
     settings: &Settings,
     tone: PageTone,
 ) -> ViewConfig {
     let pdf = info.format == Format::Pdf;
+    // EPUB pages are drawn in the colors of the theme; PDF pages are filtered.
     let filter = match tone {
-        PageTone::Sepia if pdf => PageFilter::Sepia,
-        PageTone::Dark if pdf && settings.pdf_invert_dark => PageFilter::Invert,
+        PageTone::Sepia if pdf || info.caps.reflowable => PageFilter::Sepia,
+        PageTone::Dark if info.caps.reflowable || (pdf && settings.pdf_invert_dark) => {
+            PageFilter::Invert
+        }
         _ => PageFilter::None,
     };
     ViewConfig {

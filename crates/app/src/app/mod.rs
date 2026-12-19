@@ -20,7 +20,6 @@ use e_reader_core::view::tiles::TileKey;
 use e_reader_core::worker::{Worker, WorkerEvent};
 use slint::{ComponentHandle, Rgba8Pixel, SharedPixelBuffer};
 use std::cell::{Cell, RefCell};
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,7 +38,8 @@ pub struct Launch {
 }
 
 impl Launch {
-    pub fn from_args(args: impl Iterator<Item = OsString>) -> Result<Self> {
+    #[cfg(not(target_os = "android"))]
+    pub fn from_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Self> {
         #[cfg(feature = "devtools")]
         {
             let (dev, open) = crate::devtools::Options::parse(args)?;
@@ -86,6 +86,8 @@ pub struct App {
     reader_animating: Cell<bool>,
     reader_timer: slint::Timer,
     notice_timer: slint::Timer,
+    access_timer: slint::Timer,
+    layout_timer: slint::Timer,
     settings_timer: slint::Timer,
     library_timer: slint::Timer,
     library_view: RefCell<LibraryView>,
@@ -109,6 +111,8 @@ pub fn run(launch: Launch) -> Result<()> {
     #[cfg(feature = "devtools")]
     crate::devtools::install(&app, &launch.dev)?;
     app.start_background_checks();
+    app.check_storage_access();
+    app.receive_opened_file();
     #[cfg(feature = "devtools")]
     let browse = launch.dev.screen == Some(Screen::Browser);
     #[cfg(not(feature = "devtools"))]
@@ -153,6 +157,24 @@ fn pixels(bitmap: &e_reader_core::document::Bitmap) -> SharedPixelBuffer<Rgba8Pi
     buffer
 }
 
+/// The activity went to the background (Android): save everything now.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn on_background() {
+    if let Some(app) = APP.with(|app| app.borrow().upgrade()) {
+        app.track_position();
+        app.save_settings_now();
+        app.save_library_now();
+    }
+}
+
+/// The system is short of memory (Android): keep only what is on screen.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn on_low_memory() {
+    if let Some(app) = APP.with(|app| app.borrow().upgrade()) {
+        app.reader.borrow_mut().trim_caches();
+    }
+}
+
 fn dispatch(event: UiEvent) {
     if let Some(app) = APP.with(|app| app.borrow().upgrade()) {
         app.on_worker_event(event);
@@ -194,6 +216,8 @@ impl App {
             reader_animating: Cell::new(false),
             reader_timer: slint::Timer::default(),
             notice_timer: slint::Timer::default(),
+            access_timer: slint::Timer::default(),
+            layout_timer: slint::Timer::default(),
             settings_timer: slint::Timer::default(),
             library_timer: slint::Timer::default(),
             library_view: RefCell::new(LibraryView::new(window, dirs.covers())),
@@ -227,6 +251,7 @@ impl App {
                 app.back();
             }
         });
+        ui.on_request_access(platform::request_storage_access);
         let weak = Rc::downgrade(self);
         ui.on_theme_changed(move || {
             if let Some(app) = weak.upgrade() {
@@ -330,9 +355,72 @@ impl App {
     }
 
     pub fn navigate(&self, screen: Screen) {
+        platform::set_keep_screen_on(
+            screen == Screen::Reader && self.settings.borrow().keep_screen_on,
+        );
         if let Some(window) = self.window() {
             window.global::<AppUi>().set_screen(screen);
         }
+    }
+
+    /// Shows the permission screen until access to the files is granted.
+    fn check_storage_access(self: &Rc<Self>) {
+        if platform::has_storage_access() {
+            return;
+        }
+        self.navigate(Screen::Permission);
+        let weak = Rc::downgrade(self);
+        self.access_timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_secs(1),
+            move || {
+                let Some(app) = weak.upgrade() else { return };
+                if platform::has_storage_access() {
+                    app.access_timer.stop();
+                    app.navigate(Screen::Library);
+                    app.start_background_checks();
+                }
+            },
+        );
+    }
+
+    /// Opens the file another application handed over at launch, if any.
+    fn receive_opened_file(&self) {
+        let imports = self.dirs.cache.join("imports");
+        background(
+            move || platform::opened_with(imports),
+            |app, path| {
+                if let Some(path) = path {
+                    app.open_imported(path);
+                }
+            },
+        );
+    }
+
+    /// Opens a received file; a copy of a book already known opens that book.
+    fn open_imported(self: &Rc<Self>, path: PathBuf) {
+        background(
+            move || {
+                let id = e_reader_core::fingerprint::file_id(&path).ok();
+                (path, id)
+            },
+            |app, (path, id)| {
+                let known = id.and_then(|id| {
+                    app.library
+                        .borrow()
+                        .get(&id)
+                        .filter(|b| !b.missing && b.path != path)
+                        .map(|b| b.id.clone())
+                });
+                match known {
+                    Some(id) => {
+                        let _ = std::fs::remove_file(&path);
+                        app.open_book_id(&id);
+                    }
+                    None => app.open_path(path),
+                }
+            },
+        );
     }
 
     /// Back button or Escape: closes the open panel, then the reader

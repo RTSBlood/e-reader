@@ -466,13 +466,21 @@ impl App {
     }
 
     fn toggle_bookmark(self: &Rc<Self>) {
-        let Some((anchor, _, _)) = self.reader.borrow().position() else {
+        let reader = self.reader.borrow();
+        let Some((anchor, _, _)) = reader.position() else {
             return;
         };
-        let page = page_of(&anchor);
+        let page = reader.page_number(anchor);
+        let numbers: Vec<i32> = self
+            .bookmarks()
+            .iter()
+            .map(|b| reader.page_number(b.anchor))
+            .collect();
+        drop(reader);
         self.edit_bookmarks(|marks| {
-            if marks.iter().any(|b| page_of(&b.anchor) == page) {
-                marks.retain(|b| page_of(&b.anchor) != page);
+            if numbers.contains(&page) {
+                let mut numbers = numbers.iter();
+                marks.retain(|_| numbers.next() != Some(&page));
             } else {
                 marks.push(Bookmark {
                     anchor,
@@ -486,18 +494,18 @@ impl App {
     /// Shows the bookmarks of the open book and whether the page has one.
     pub(super) fn show_bookmarks(&self) {
         let marks = self.bookmarks();
-        let page = self
-            .reader
-            .borrow()
+        let reader = self.reader.borrow();
+        let page = reader
             .position()
-            .map(|(anchor, ..)| page_of(&anchor));
-        let Some(window) = self.window() else { return };
+            .map(|(anchor, ..)| reader.page_number(anchor));
         let rows: Vec<BookmarkRow> = marks
             .iter()
             .map(|b| BookmarkRow {
-                page: page_of(&b.anchor),
+                page: reader.page_number(b.anchor),
             })
             .collect();
+        drop(reader);
+        let Some(window) = self.window() else { return };
         window
             .global::<ReaderUi>()
             .set_bookmarked(page.is_some_and(|p| rows.iter().any(|r| r.page == p)));

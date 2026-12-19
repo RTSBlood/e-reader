@@ -17,6 +17,8 @@ export global AppUi {
     callback theme-changed();
     // Back button or Escape; Rust decides what closes.
     callback back();
+    // Opens the system screen that grants access to the files.
+    callback request-access();
 
     public pure function notice-text(notice: Notice) -> string {
         if (notice == Notice.menu-hint) {

@@ -112,3 +112,18 @@ pub fn licenses_file() -> Option<PathBuf> {
         .join("THIRD-PARTY-NOTICES.html");
     file.is_file().then_some(file)
 }
+
+/// Desktop systems need no permission to read files.
+pub fn has_storage_access() -> bool {
+    true
+}
+
+pub fn request_storage_access() {}
+
+/// The screen saver is the system's business on desktop.
+pub fn set_keep_screen_on(_on: bool) {}
+
+/// Desktop opens files from the command line instead.
+pub fn opened_with(_imports: PathBuf) -> Option<PathBuf> {
+    None
+}
