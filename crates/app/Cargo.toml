@@ -40,3 +40,23 @@ slint = { version = "1.19.1", default-features = false, features = ["std", "comp
 slint-build = "1.19.1"
 winresource = "0.1.34"
 
+# Packaging with cargo-apk2 (`cargo xtask apk`). Paths are relative to this file.
+# The manifest itself is android/AndroidManifest.xml; keep `package` and the
+# SDK versions here equal to its own.
+[package.metadata.android]
+package = "io.github.rtsblood.ereader"
+apk_name = "e-reader"
+# armeabi-v7a is left out: there is no prebuilt Skia (renderer of Slint on Android) for it.
+build_targets = ["aarch64-linux-android"]
+# Holds <abi>/libpdfium.so, from `cargo xtask fetch-pdfium --target android`.
+runtime_libs = "../../vendor/pdfium/android"
+resources = "android/res"
+# Staged by `cargo xtask apk`: the manifest with its version, and the
+# third-party notices.
+manifest_override = "../../target/android/AndroidManifest.xml"
+assets = "../../target/android/assets"
+strip = "strip"
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 35

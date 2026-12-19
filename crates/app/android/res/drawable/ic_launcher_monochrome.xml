@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed icon (Android 13 and later): the pages only, tinted by the system. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.3"
+        android:scaleY="0.3"
+        android:translateX="15.6"
+        android:translateY="15">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M123,80C104,68 78,64 48,68V184C78,180 104,184 123,196Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M133,80C152,68 178,64 208,68V184C178,180 152,184 133,196Z" />
+    </group>
+</vector>

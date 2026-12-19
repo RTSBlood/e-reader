@@ -1,5 +1,6 @@
 //! Development tasks of e-reader, run with `cargo xtask <command>`.
 
+mod android;
 mod demo;
 mod dist;
 mod icons;
@@ -20,6 +21,8 @@ commands:
                          download the pinned PDFium build into vendor/pdfium/
   icons                  regenerate the Windows icon from its SVG source
   demo-files             generate the synthetic documents into target/demo/
+  apk [--release] [--abi arm64-v8a|armeabi-v7a|x86_64|all]
+                         package the Android application into dist/ with cargo-apk2
   licenses               write the third-party notices into target/licenses/ (cargo-about)
   dist --target windows|linux
                          build in release mode and pack the application into dist/";
@@ -48,6 +51,11 @@ fn run() -> Result<()> {
             Some(target) => dist::run(&root, target),
             None => bail!("`dist` needs `--target windows` or `--target linux`"),
         },
+        "apk" => android::apk(
+            &root,
+            rest.iter().any(|a| a == "--release"),
+            util::option(rest, "--abi")?.unwrap_or("all"),
+        ),
         "fetch-pdfium" => pdfium::fetch(&root, util::option(rest, "--target")?.unwrap_or("host")),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
