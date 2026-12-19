@@ -23,6 +23,9 @@ fn pdf_documents() {
     page_sizes(doc.as_ref());
     tiles_match_the_whole_page(doc.as_mut());
     filters_apply(doc.as_mut());
+    search_and_highlights(doc.as_mut());
+    assert!(doc.outline().unwrap().is_empty());
+    passwords(&mut ctx, dir.path());
     broken_files(&mut ctx, dir.path());
 }
 
@@ -89,6 +92,44 @@ fn filters_apply(doc: &mut dyn Document) {
     // The top-left corner is blank paper: white, then black once inverted.
     assert_eq!(&plain.pixels[..4], &[255, 255, 255, 255]);
     assert_eq!(&dark.pixels[..4], &[0, 0, 0, 255]);
+}
+
+fn search_and_highlights(doc: &mut dyn Document) {
+    let hits = doc.search(4, "MARKER5").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].matched, "marker5");
+    assert!(hits[0].after.starts_with(' ') && hits[0].after.len() <= 40);
+    match hits[0].target {
+        e_reader_core::view::Anchor::Fixed { page, frac } => {
+            assert_eq!(page, 4);
+            assert!(frac > 0.1 && frac < 0.3, "{frac}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(doc.search(4, "marker6").unwrap().is_empty());
+    let rects = doc.highlights(4, "marker5").unwrap();
+    assert!(!rects.is_empty());
+    for r in rects {
+        assert!(
+            0.0 <= r.x0 && r.x0 < r.x1 && r.x1 <= 1.0 && 0.0 <= r.y0 && r.y0 < r.y1 && r.y1 <= 1.0,
+            "{r:?}"
+        );
+    }
+}
+
+fn passwords(ctx: &mut OpenContext, dir: &std::path::Path) {
+    let path = dir.join("locked.pdf");
+    testkit::write_encrypted_pdf(&path, "secret").unwrap();
+    assert!(matches!(
+        document::open(&path, ctx, None),
+        Err(DocError::PasswordRequired)
+    ));
+    assert!(matches!(
+        document::open(&path, ctx, Some("nope")),
+        Err(DocError::PasswordIncorrect)
+    ));
+    let doc = document::open(&path, ctx, Some("secret")).unwrap();
+    assert_eq!(doc.page_count(), 1);
 }
 
 fn broken_files(ctx: &mut OpenContext, dir: &std::path::Path) {

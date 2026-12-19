@@ -4,10 +4,14 @@
 //! thread that will make every call (the document thread), and leaked so
 //! that documents and pages can borrow it for `'static`.
 
-use super::{Bitmap, Capabilities, DocError, DocInfo, Document, Format, RenderRequest};
+use super::{
+    Bitmap, Capabilities, DocError, DocInfo, Document, Format, OutlineItem, RenderRequest,
+    SearchHit,
+};
 use crate::cache::{LruCache, budgets};
 use crate::filters;
-use crate::geometry::{PageSize, RectPx};
+use crate::geometry::{PageSize, RectNorm, RectPx};
+use crate::view::Anchor;
 use pdfium_render::prelude::*;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -21,6 +25,12 @@ thread_local! {
 
 /// Pages kept open so that consecutive tiles do not parse the page again.
 const OPEN_PAGES: usize = 3;
+
+/// Most outline entries read, against hostile documents.
+const MAX_OUTLINE: usize = 5000;
+const MAX_OUTLINE_DEPTH: u32 = 32;
+/// Characters of context on each side of a search hit.
+const EXCERPT: usize = 40;
 
 /// A full-width band of a rendered page: page, page size, top and height.
 type StripKey = (usize, u32, u32, u32, u32);
@@ -263,9 +273,103 @@ impl Document for PdfDoc {
             pixels,
         })
     }
+
+    fn outline(&mut self) -> Result<Vec<OutlineItem>, DocError> {
+        let mut items = Vec::new();
+        let root = self.document.bookmarks().root();
+        self.outline_level(root, 0, &mut items);
+        Ok(items)
+    }
+
+    fn search(&mut self, section: usize, query: &str) -> Result<Vec<SearchHit>, DocError> {
+        let full = self.page(section)?.text().map_err(DocError::corrupt)?.all();
+        let bounds = self.match_bounds(section, query)?;
+        let height = self.page_size(section).height;
+        Ok(super::find_in_text(&full, query, EXCERPT)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (before, matched, after))| {
+                // The top of the n-th match found by PDFium positions the hit.
+                let frac = bounds
+                    .get(i)
+                    .and_then(|rects| rects.iter().map(|r| r.top().value).reduce(f32::max))
+                    .map_or(0.0, |top| ((height - top) / height).clamp(0.0, 1.0));
+                SearchHit {
+                    page: section,
+                    target: Anchor::Fixed {
+                        page: section as u32,
+                        frac,
+                    },
+                    before,
+                    matched,
+                    after,
+                }
+            })
+            .collect())
+    }
+
+    fn highlights(&mut self, page: usize, query: &str) -> Result<Vec<RectNorm>, DocError> {
+        let size = self.page_size(page);
+        let (w, h) = (size.width, size.height);
+        Ok(self
+            .match_bounds(page, query)?
+            .into_iter()
+            .flatten()
+            .map(|r| RectNorm {
+                x0: r.left().value / w,
+                y0: (h - r.top().value) / h,
+                x1: r.right().value / w,
+                y1: (h - r.bottom().value) / h,
+            })
+            .collect())
+    }
 }
 
 impl PdfDoc {
+    fn outline_level(
+        &self,
+        first: Option<PdfBookmark<'_>>,
+        level: u32,
+        out: &mut Vec<OutlineItem>,
+    ) {
+        let mut next = first;
+        while let Some(bookmark) = next {
+            if out.len() >= MAX_OUTLINE {
+                return;
+            }
+            let page = bookmark.destination().and_then(|d| d.page_index().ok());
+            if let Some(page) = page {
+                out.push(OutlineItem {
+                    title: bookmark.title().unwrap_or_default().trim().to_string(),
+                    level,
+                    target: Anchor::Fixed {
+                        page: u32::try_from(page).unwrap_or(0),
+                        frac: 0.0,
+                    },
+                });
+            }
+            if level < MAX_OUTLINE_DEPTH {
+                self.outline_level(bookmark.first_child(), level + 1, out);
+            }
+            next = bookmark.next_sibling();
+        }
+    }
+
+    /// Bounds of every match of `query` on `page`, in PDF points (PDFium search,
+    /// case-insensitive).
+    fn match_bounds(&mut self, page: usize, query: &str) -> Result<Vec<Vec<PdfRect>>, DocError> {
+        let page = self.page(page)?;
+        let text = page.text().map_err(DocError::corrupt)?;
+        let Ok(search) = text.search(query, &PdfSearchOptions::new()) else {
+            return Ok(Vec::new());
+        };
+        Ok(search
+            .iter(PdfSearchDirection::SearchForward)
+            .take(super::MAX_HITS)
+            .map(|segments| segments.iter().map(|s| s.bounds()).collect())
+            .collect())
+    }
+
     /// Renders rows `[top, top + height)` of the page drawn at `page_px`, as opaque RGBA.
     fn render_band(
         &mut self,

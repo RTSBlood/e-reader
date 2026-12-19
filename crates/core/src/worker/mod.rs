@@ -9,6 +9,7 @@
 //! broken file yields an error event, never a crash.
 
 pub mod books;
+pub mod reading;
 
 use crate::document::{
     self, Bitmap, DocError, DocInfo, Document, ErrorCode, OpenContext, RenderRequest,
@@ -50,6 +51,24 @@ pub enum WorkerEvent {
     PageSizesChanged {
         epoch: u64,
         sizes: Vec<(usize, PageSize)>,
+    },
+    OutlineReady {
+        epoch: u64,
+        items: Vec<crate::document::OutlineItem>,
+    },
+    /// Hits found since the previous report; `searched` sections out of `total`.
+    SearchProgress {
+        epoch: u64,
+        id: u64,
+        hits: Vec<crate::document::SearchHit>,
+        searched: usize,
+        total: usize,
+        done: bool,
+    },
+    HighlightsReady {
+        epoch: u64,
+        page: usize,
+        rects: Vec<crate::geometry::RectNorm>,
     },
     /// A file probed for the library.
     BookProbed {

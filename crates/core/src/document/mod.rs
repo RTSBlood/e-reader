@@ -97,6 +97,40 @@ pub struct SearchHit {
     pub after: String,
 }
 
+/// Most search hits kept for one query.
+pub const MAX_HITS: usize = 500;
+
+/// Case-insensitive occurrences of `query` in `text`, without regular
+/// expressions, each with up to `context` characters before and after.
+pub fn find_in_text(text: &str, query: &str, context: usize) -> Vec<(String, String, String)> {
+    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let chars: Vec<char> = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    let folded: Vec<char> = chars.iter().map(|&c| fold(c)).collect();
+    let needle: Vec<char> = query.trim().chars().map(fold).collect();
+    let mut hits = Vec::new();
+    if needle.is_empty() || needle.len() > folded.len() {
+        return hits;
+    }
+    let mut i = 0;
+    while i + needle.len() <= folded.len() && hits.len() < MAX_HITS {
+        if folded[i..i + needle.len()] == needle[..] {
+            let end = i + needle.len();
+            let before: String = chars[i.saturating_sub(context)..i].iter().collect();
+            let after: String = chars[end..(end + context).min(chars.len())]
+                .iter()
+                .collect();
+            hits.push((before, chars[i..end].iter().collect(), after));
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    hits
+}
+
 /// Why a document or a page cannot be shown.
 #[derive(Debug, thiserror::Error)]
 pub enum DocError {
@@ -359,6 +393,20 @@ fn open_as(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_text_ignoring_case() {
+        let hits = find_in_text("Le Chat et le chat.\nUn CHAT", "chat", 3);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(
+            hits[0],
+            ("Le ".to_string(), "Chat".to_string(), " et".to_string())
+        );
+        assert_eq!(hits[2].0, "Un ");
+        assert!(find_in_text("abc", "", 3).is_empty());
+        assert!(find_in_text("ab", "abc", 3).is_empty());
+        assert_eq!(find_in_text("Éte été ÉTÉ", "été", 0).len(), 2);
+    }
 
     #[test]
     fn detects_format_by_extension_and_content() {
