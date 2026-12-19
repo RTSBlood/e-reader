@@ -217,19 +217,28 @@ pub trait Document {
         let (page, frac) = self.resolve(anchor);
         ((page as f32 + frac) / (count - 1) as f32).clamp(0.0, 1.0)
     }
-    /// Cover image fitted into `max_width × max_height`.
+    /// Cover image fitted into `max_width × max_height`; a page taller than
+    /// the box shows its top part at the full width of the box.
     fn cover(&mut self, max_width: u32, max_height: u32) -> Result<Bitmap, DocError> {
         if self.page_count() == 0 {
             return Err(DocError::corrupt("no page"));
         }
         let size = self.page_size(0).sanitized();
-        let scale = (max_width as f32 / size.width).min(max_height as f32 / size.height);
-        let w = ((size.width * scale).round() as u32).max(1);
-        let h = ((size.height * scale).round() as u32).max(1);
+        let box_aspect = f64::from(max_height) / f64::from(max_width.max(1));
+        let (page_px, rect) = if size.aspect() > box_aspect {
+            let w = max_width.max(1);
+            let h = (f64::from(w) * size.aspect()).round() as u32;
+            ((w, h), RectPx::new(0, 0, w, max_height.min(h)))
+        } else {
+            let scale = (max_width as f32 / size.width).min(max_height as f32 / size.height);
+            let w = ((size.width * scale).round() as u32).max(1);
+            let h = ((size.height * scale).round() as u32).max(1);
+            ((w, h), RectPx::new(0, 0, w, h))
+        };
         self.render(&RenderRequest {
             page: 0,
-            page_px: (w, h),
-            rect: RectPx::new(0, 0, w, h),
+            page_px,
+            rect,
             filter: PageFilter::None,
         })
     }

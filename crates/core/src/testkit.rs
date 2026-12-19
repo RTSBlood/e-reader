@@ -211,6 +211,39 @@ pub fn write_cbz(path: &Path, pages: u32, extras: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Writes `count` small two-page comics into `dir`, to fill a library.
+pub fn write_many(dir: &Path, count: u32) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for book in 0..count {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(
+            dir.join(format!("Book {:03}.cbz", book + 1)),
+        )?);
+        for page in 0..2 {
+            zip.start_file(format!("{}.jpg", page + 1), options)
+                .map_err(std::io::Error::other)?;
+            zip.write_all(&jpeg(&comic_page(book + page, 200, 300))?)?;
+        }
+        zip.finish().map_err(std::io::Error::other)?;
+    }
+    Ok(())
+}
+
+/// Writes the demonstration documents into `dir`; returns the books written.
+pub fn write_demo(engine: PdfEngine, dir: &Path) -> Result<Vec<PathBuf>, DocError> {
+    std::fs::create_dir_all(dir)?;
+    let books = vec![
+        dir.join("Demo document.pdf"),
+        dir.join("Demo comic.cbz"),
+        dir.join("Demo webtoon"),
+    ];
+    write_pdf(engine, &books[0], 300)?;
+    write_cbz(&books[1], 24, false)?;
+    write_webtoon(&books[2], 12, 800, 6000)?;
+    Ok(books)
+}
+
 /// Writes `count` tall images into `dir`.
 pub fn write_webtoon(dir: &Path, count: u32, width: u32, height: u32) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;

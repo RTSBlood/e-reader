@@ -130,3 +130,63 @@ fn survives_panics_and_resumes_sliced_jobs() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+#[test]
+fn probes_books_and_writes_covers() {
+    use e_reader_core::worker::books::{LoadCover, ProbeBook};
+    let dir = tempfile::tempdir().unwrap();
+    let comic = dir.path().join("My comic.cbz");
+    testkit::write_cbz(&comic, 3, false).unwrap();
+    let strip = dir.path().join("strip");
+    testkit::write_webtoon(&strip, 2, 100, 600).unwrap();
+    let covers = dir.path().join("covers");
+    let (worker, rx) = spawn(dir.path());
+    for path in [comic.clone(), strip.clone(), dir.path().join("missing.cbz")] {
+        worker.submit(
+            Priority::Background,
+            Box::new(ProbeBook {
+                path,
+                covers: covers.clone(),
+            }),
+        );
+    }
+    let mut probes = Vec::new();
+    for _ in 0..3 {
+        match next(&rx) {
+            WorkerEvent::BookProbed { result, .. } => probes.push(result),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let comic_probe = probes[0].as_ref().unwrap();
+    assert_eq!(
+        (comic_probe.title.as_str(), comic_probe.page_count),
+        ("My comic", 3)
+    );
+    assert_eq!(comic_probe.id.len(), 16);
+    let strip_probe = probes[1].as_ref().unwrap();
+    assert_eq!(
+        strip_probe.format,
+        e_reader_core::document::Format::ImageFolder
+    );
+    assert_eq!(strip_probe.title, "strip");
+    assert!(probes[2].is_err());
+
+    let cover = covers.join(format!("{}.jpg", comic_probe.id));
+    assert!(cover.is_file());
+    worker.submit(
+        Priority::Background,
+        Box::new(LoadCover {
+            id: "x".into(),
+            path: cover,
+        }),
+    );
+    match next(&rx) {
+        WorkerEvent::CoverReady {
+            bitmap: Some(bitmap),
+            ..
+        } => {
+            assert!(bitmap.width <= 300 && bitmap.height <= 450 && bitmap.height >= 300);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}

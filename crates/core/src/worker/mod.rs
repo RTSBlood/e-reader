@@ -8,6 +8,8 @@
 //! visible tiles always come first. Every job runs under `catch_unwind`: a
 //! broken file yields an error event, never a crash.
 
+pub mod books;
+
 use crate::document::{
     self, Bitmap, DocError, DocInfo, Document, ErrorCode, OpenContext, RenderRequest,
 };
@@ -48,6 +50,16 @@ pub enum WorkerEvent {
     PageSizesChanged {
         epoch: u64,
         sizes: Vec<(usize, PageSize)>,
+    },
+    /// A file probed for the library.
+    BookProbed {
+        path: PathBuf,
+        result: Result<crate::library::Probe, ErrorCode>,
+    },
+    /// A cover decoded for the library grid (`None` if it cannot be read).
+    CoverReady {
+        id: String,
+        bitmap: Option<Bitmap>,
     },
     /// Result of a job submitted with [`Worker::submit`].
     JobDone {
@@ -140,6 +152,14 @@ impl Queue {
             .map(|job| Task::Job(job, Priority::Background))
     }
 
+    fn is_empty(&self) -> bool {
+        self.control.is_empty()
+            && self.visible.is_empty()
+            && self.preload.is_empty()
+            && self.interactive.is_empty()
+            && self.background.is_empty()
+    }
+
     fn drop_document_work(&mut self) {
         self.visible.clear();
         self.preload.clear();
@@ -153,6 +173,8 @@ struct Shared {
     epoch: AtomicU64,
     /// Page the reader shows, to measure pages nearest to it first.
     current_page: AtomicUsize,
+    /// A task is running.
+    busy: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -178,6 +200,7 @@ impl Worker {
             wake: Condvar::new(),
             epoch: AtomicU64::new(0),
             current_page: AtomicUsize::new(0),
+            busy: std::sync::atomic::AtomicBool::new(false),
         });
         let thread_shared = shared.clone();
         let thread = std::thread::Builder::new()
@@ -242,6 +265,12 @@ impl Worker {
         });
     }
 
+    /// Whether no task runs or waits.
+    pub fn is_idle(&self) -> bool {
+        let queue = self.shared.lock();
+        queue.is_empty() && !self.shared.busy.load(Ordering::SeqCst)
+    }
+
     /// Drops the pending interactive jobs (for example a search being replaced).
     pub fn cancel_interactive(&self) {
         self.push(|q| q.interactive.clear());
@@ -273,6 +302,7 @@ fn run(shared: &Shared, ctx: OpenContext, sink: &EventSink) {
                     return;
                 }
                 if let Some(task) = queue.pop() {
+                    shared.busy.store(true, Ordering::SeqCst);
                     break task;
                 }
                 queue = shared
@@ -313,6 +343,7 @@ fn run(shared: &Shared, ctx: OpenContext, sink: &EventSink) {
                 }
             }
         }
+        shared.busy.store(false, Ordering::SeqCst);
     }
 }
 

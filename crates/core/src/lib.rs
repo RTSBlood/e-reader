@@ -9,8 +9,11 @@ pub mod document;
 pub mod filters;
 pub mod fingerprint;
 pub mod geometry;
+pub mod library;
 pub mod natural_sort;
+pub mod scan;
 pub mod settings;
+pub mod storage;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod view;
