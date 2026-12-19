@@ -1,0 +1,13 @@
+// Calls `frame()` once per rendered frame while `running` is true.
+// Rust advances every animation from the real clock on each call.
+export component FrameTicker {
+    in property <bool> running;
+    callback frame();
+
+    property <duration> now: running ? animation-tick() : 0ms;
+    changed now => {
+        if (running) {
+            root.frame();
+        }
+    }
+}

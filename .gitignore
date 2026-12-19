@@ -1,0 +1,13 @@
+/target/
+/vendor/
+/dist/
+*.keystore
+*.jks
+*.apk
+*.aab
+.env*
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini

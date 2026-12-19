@@ -1,0 +1,82 @@
+import { Theme } from "theme.slint";
+import { IconButton, TextButton } from "widgets.slint";
+
+export global LibraryUi {
+    in property <bool> empty: true;
+
+    callback add-books();
+    callback open-settings();
+}
+
+export component LibraryScreen inherits Rectangle {
+    background: Theme.bg;
+
+    VerticalLayout {
+        Rectangle {
+            height: Theme.bar-height;
+            background: Theme.surface;
+            HorizontalLayout {
+                padding-left: Theme.space-l;
+                padding-right: Theme.space-xs;
+                spacing: Theme.space-xs;
+                Text {
+                    text: "e-reader";
+                    font-size: Theme.text-l;
+                    font-weight: 700;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                IconButton {
+                    icon: @image-url("icons/plus.svg");
+                    label: @tr("Add books");
+                    clicked => { LibraryUi.add-books(); }
+                }
+                IconButton {
+                    icon: @image-url("icons/settings.svg");
+                    label: @tr("Settings");
+                    clicked => { LibraryUi.open-settings(); }
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.divider;
+            }
+        }
+
+        if LibraryUi.empty: VerticalLayout {
+            alignment: center;
+            spacing: Theme.space-l;
+            padding: Theme.space-xl;
+            Image {
+                source: @image-url("icons/library.svg");
+                height: 56px;
+                colorize: Theme.text-secondary;
+            }
+            Text {
+                text: @tr("Your library is empty");
+                font-size: Theme.text-l;
+                font-weight: 600;
+                color: Theme.text;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            Text {
+                text: @tr("Add PDF, EPUB, CBZ or CBR files, or folders of images, from this device.");
+                font-size: Theme.text-s;
+                color: Theme.text-secondary;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: center;
+                TextButton {
+                    text: @tr("Add books");
+                    primary: true;
+                    clicked => { LibraryUi.add-books(); }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,31 @@
+// Application-wide state shared by every screen.
+
+export enum Screen { library, browser, reader, settings, about, permission }
+
+// Short messages; Rust picks the code, Slint the sentence.
+export enum Notice { none, menu-hint, first-page, last-page }
+
+export global AppUi {
+    in-out property <Screen> screen: Screen.library;
+    // Drives the frame ticker; Rust clears it when nothing animates.
+    in property <bool> ticking;
+    in property <Notice> notice;
+    in property <bool> notice-shown;
+
+    callback frame();
+    // Back button or Escape; Rust decides what closes.
+    callback back();
+
+    public pure function notice-text(notice: Notice) -> string {
+        if (notice == Notice.menu-hint) {
+            return @tr("Tap the center to show the menu");
+        }
+        if (notice == Notice.first-page) {
+            return @tr("Start of the document");
+        }
+        if (notice == Notice.last-page) {
+            return @tr("End of the document");
+        }
+        return "";
+    }
+}

@@ -1,0 +1,49 @@
+import { Theme, ThemeChoice } from "theme.slint";
+import { AppUi, Screen, Notice } from "app.slint";
+import { FrameTicker } from "ticker.slint";
+import { Toast } from "widgets.slint";
+import { LibraryScreen, LibraryUi } from "library.slint";
+import { SettingsScreen, SettingsUi } from "settings.slint";
+
+export { Theme, ThemeChoice, AppUi, Screen, Notice, LibraryUi, SettingsUi }
+
+export component AppWindow inherits Window {
+    title: "e-reader";
+    icon: @image-url("../assets/icon/e-reader.svg");
+    preferred-width: 1100px;
+    preferred-height: 800px;
+    min-width: 320px;
+    min-height: 480px;
+    background: Theme.bg;
+    default-font-size: Theme.text-m;
+
+    FrameTicker {
+        running: AppUi.ticking;
+        frame => { AppUi.frame(); }
+    }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape || event.text == Key.Back) {
+                AppUi.back();
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            x: root.safe-area-insets.left;
+            y: root.safe-area-insets.top;
+            width: root.width - root.safe-area-insets.left - root.safe-area-insets.right;
+            height: root.height - root.safe-area-insets.top - root.safe-area-insets.bottom;
+
+            if AppUi.screen == Screen.library: LibraryScreen { }
+            if AppUi.screen == Screen.settings: SettingsScreen { }
+        }
+    }
+
+    Toast {
+        text: AppUi.notice-text(AppUi.notice);
+        shown: AppUi.notice-shown;
+    }
+}

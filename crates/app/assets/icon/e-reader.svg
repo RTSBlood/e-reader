@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <rect width="256" height="256" rx="56" fill="#B4532A"/>
+  <path d="M123 80C104 68 78 64 48 68V184C78 180 104 184 123 196Z" fill="#FFFFFF"/>
+  <path d="M133 80C152 68 178 64 208 68V184C178 180 152 184 133 196Z" fill="#FFFFFF"/>
+  <g fill="none" stroke="#B4532A" stroke-width="6" stroke-linecap="round" opacity="0.35">
+    <path d="M66 100C82 99 96 101 106 106"/>
+    <path d="M66 124C82 123 96 125 106 130"/>
+    <path d="M66 148C82 147 96 149 106 154"/>
+    <path d="M190 100C174 99 160 101 150 106"/>
+    <path d="M190 124C174 123 160 125 150 130"/>
+    <path d="M190 148C174 147 160 149 150 154"/>
+  </g>
+</svg>

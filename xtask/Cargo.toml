@@ -1,0 +1,18 @@
+[package]
+name = "xtask"
+description = "Development tasks of e-reader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+flate2 = "1.1.11"
+ico = "0.6.0"
+resvg = { version = "0.51.0", default-features = false }
+sha2 = "0.11.3"
+tar = "0.4.47"
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default", "gzip"] }

@@ -1,0 +1,38 @@
+[package]
+name = "e-reader"
+description = "A lightweight reader for PDF, EPUB, CBZ, CBR and image folders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "e_reader"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "e-reader"
+path = "src/main.rs"
+
+[features]
+default = []
+devtools = ["dep:image"]
+
+[dependencies]
+anyhow = "1.0.105"
+e-reader-core = { path = "../core" }
+image = { version = "0.25.10", default-features = false, features = ["png"], optional = true }
+log = "0.4.35"
+sys-locale = "0.3.2"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "accessibility"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06"] }
+
+[build-dependencies]
+slint-build = "1.19.1"
+winresource = "0.1.34"

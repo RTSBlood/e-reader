@@ -1,0 +1,53 @@
+import { Palette } from "std-widgets.slint";
+
+export enum ThemeChoice { system, light, sepia, dark }
+
+export enum ThemeKind { light, sepia, dark }
+
+// Colors, spacing and type scale of the whole application.
+export global Theme {
+    in property <ThemeChoice> choice: ThemeChoice.system;
+    out property <ThemeKind> kind: choice == ThemeChoice.light ? ThemeKind.light
+        : choice == ThemeChoice.sepia ? ThemeKind.sepia
+        : choice == ThemeChoice.dark ? ThemeKind.dark
+        : Palette.color-scheme == ColorScheme.dark ? ThemeKind.dark : ThemeKind.light;
+    out property <bool> is-dark: kind == ThemeKind.dark;
+
+    out property <color> bg: pick(#F6F5F2, #EFE6D2, #121212);
+    out property <color> surface: pick(#FFFFFF, #F7F0DF, #1D1D1D);
+    out property <color> text: pick(#1C1B19, #4A3B2A, #E4E1DA);
+    out property <color> text-secondary: pick(#6B6860, #7A6A55, #A09C94);
+    out property <color> accent: pick(#B4532A, #A0522D, #E0895B);
+    out property <color> on-accent: is-dark ? #121212 : #FFFFFF;
+    out property <color> divider: pick(#E4E1DA, #DDD2BA, #2C2C2C);
+    out property <color> reader-bg: pick(#E9E7E2, #E6DCC6, #0B0B0B);
+    out property <color> page: pick(#FFFFFF, #F4ECD8, #161616);
+    out property <color> page-text: pick(#1C1B19, #4A3B2A, #D0CCC4);
+    out property <color> page-back: pick(#F0EFEC, #EADFC8, #222222);
+    out property <color> pressed: is-dark ? #FFFFFF1F : #0000001A;
+    out property <color> hover: is-dark ? #FFFFFF12 : #0000000D;
+    out property <color> scrim: #00000066;
+
+    out property <length> space-xs: 4px;
+    out property <length> space-s: 8px;
+    out property <length> space-m: 12px;
+    out property <length> space-l: 16px;
+    out property <length> space-xl: 24px;
+    out property <length> radius-s: 8px;
+    out property <length> radius-m: 12px;
+    out property <length> text-xs: 12px;
+    out property <length> text-s: 14px;
+    out property <length> text-m: 16px;
+    out property <length> text-l: 20px;
+    out property <length> text-xl: 28px;
+    out property <length> touch: 44px;
+    out property <length> bar-height: 56px;
+    out property <duration> bar-anim: 180ms;
+
+    pure function pick(light: color, sepia: color, dark: color) -> color {
+        if (kind == ThemeKind.sepia) {
+            return sepia;
+        }
+        return kind == ThemeKind.dark ? dark : light;
+    }
+}

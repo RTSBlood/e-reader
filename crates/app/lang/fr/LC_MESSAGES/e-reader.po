@@ -1,0 +1,53 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: e-reader\n"
+"Language: fr\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n > 1);\n"
+
+msgid "Tap the center to show the menu"
+msgstr "Touchez le centre pour afficher le menu"
+
+msgid "Start of the document"
+msgstr "Début du document"
+
+msgid "End of the document"
+msgstr "Fin du document"
+
+msgid "Add books"
+msgstr "Ajouter des livres"
+
+msgid "Settings"
+msgstr "Réglages"
+
+msgid "Your library is empty"
+msgstr "Votre bibliothèque est vide"
+
+msgid "Add PDF, EPUB, CBZ or CBR files, or folders of images, from this device."
+msgstr "Ajoutez des fichiers PDF, EPUB, CBZ ou CBR, ou des dossiers d’images, depuis cet appareil."
+
+msgid "Back"
+msgstr "Retour"
+
+msgid "General"
+msgstr "Général"
+
+msgid "Language"
+msgstr "Langue"
+
+msgid "System"
+msgstr "Système"
+
+msgid "Theme"
+msgstr "Thème"
+
+msgid "Light"
+msgstr "Clair"
+
+msgid "Sepia"
+msgstr "Sépia"
+
+msgid "Dark"
+msgstr "Sombre"
