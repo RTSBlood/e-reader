@@ -1,6 +1,9 @@
 //! The common contract of every document format, format detection and opening.
 
 pub mod archive;
+#[cfg(feature = "cbr")]
+pub mod cbr;
+pub mod epub;
 pub mod images;
 pub mod pdf;
 
@@ -214,6 +217,16 @@ pub trait Document {
     fn relayout(&mut self, _params: &LayoutParams) -> Result<bool, DocError> {
         Ok(false)
     }
+    /// Advances a layout started by [`Document::relayout`] until `deadline`;
+    /// returns its progress (0 to 1), or `None` once the pages are ready.
+    fn layout_step(&mut self, _deadline: std::time::Instant) -> Option<f32> {
+        None
+    }
+    /// Reflowable documents: the chapter and first character of each page,
+    /// and the length of each chapter, to convert positions.
+    fn page_starts(&self) -> Option<crate::view::ReflowMap> {
+        None
+    }
     fn outline(&mut self) -> Result<Vec<OutlineItem>, DocError> {
         Ok(Vec::new())
     }
@@ -278,6 +291,9 @@ pub trait Document {
     }
 }
 
+/// Reports the progress of a long opening, from 0 to 1.
+pub type ProgressFn = Box<dyn FnMut(f32) + Send>;
+
 /// Everything the document thread needs to open documents.
 pub struct OpenContext {
     /// Where to look for the PDF engine, in order.
@@ -285,6 +301,8 @@ pub struct OpenContext {
     pub pdf: Option<PdfEngine>,
     /// Folder for extracted archives and layout caches.
     pub cache_dir: PathBuf,
+    /// Set while a document opens, for long openings (CBR extraction).
+    pub progress: Option<ProgressFn>,
 }
 
 impl OpenContext {
@@ -293,6 +311,13 @@ impl OpenContext {
             pdfium_candidates,
             pdf: None,
             cache_dir,
+            progress: None,
+        }
+    }
+
+    pub fn report_progress(&mut self, fraction: f32) {
+        if let Some(progress) = self.progress.as_mut() {
+            progress(fraction);
         }
     }
 
@@ -386,7 +411,11 @@ fn open_as(
         )?)),
         Format::Cbz => Ok(Box::new(archive::open_cbz(path)?)),
         Format::ImageFolder => Ok(Box::new(images::open_folder(path)?)),
-        Format::Epub | Format::Cbr => Err(DocError::Unsupported),
+        #[cfg(feature = "cbr")]
+        Format::Cbr => Ok(Box::new(cbr::open_cbr(path, ctx)?)),
+        #[cfg(not(feature = "cbr"))]
+        Format::Cbr => Err(DocError::Unsupported),
+        Format::Epub => Ok(Box::new(epub::open_epub(path, &ctx.cache_dir)?)),
     }
 }
 

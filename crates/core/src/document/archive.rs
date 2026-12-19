@@ -19,7 +19,7 @@ pub struct CbzSource {
 }
 
 /// Whether an entry of the archive can be a page.
-fn is_page_name(name: &str) -> bool {
+pub(crate) fn is_page_name(name: &str) -> bool {
     let hidden = name
         .split(['/', '\\'])
         .any(|part| part.starts_with('.') || part == "__MACOSX");

@@ -237,10 +237,12 @@ pub fn write_demo(engine: PdfEngine, dir: &Path) -> Result<Vec<PathBuf>, DocErro
         dir.join("Demo document.pdf"),
         dir.join("Demo comic.cbz"),
         dir.join("Demo webtoon"),
+        dir.join("Demo book.epub"),
     ];
     write_pdf(engine, &books[0], 300)?;
     write_cbz(&books[1], 24, false)?;
     write_webtoon(&books[2], 12, 800, 6000)?;
+    write_epub(&books[3], 12)?;
     Ok(books)
 }
 
@@ -500,6 +502,100 @@ pub fn write_encrypted_pdf(path: &Path, password: &str) -> std::io::Result<()> {
         .as_bytes(),
     );
     std::fs::write(path, out)
+}
+
+/// Writes an EPUB 3 of `chapters` chapters of placeholder text with
+/// headings, lists, a quotation, an image, a table of contents and a cover.
+pub fn write_epub(path: &Path, chapters: u32) -> std::io::Result<()> {
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path)?);
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let put =
+        |zip: &mut zip::ZipWriter<std::fs::File>, name: &str, data: &[u8]| -> std::io::Result<()> {
+            zip.start_file(name, stored)
+                .map_err(std::io::Error::other)?;
+            zip.write_all(data)
+        };
+    put(&mut zip, "mimetype", b"application/epub+zip")?;
+    put(
+        &mut zip,
+        "META-INF/container.xml",
+        br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+    )?;
+    let mut manifest = String::new();
+    let mut spine = String::new();
+    let mut toc = String::new();
+    for n in 1..=chapters {
+        manifest.push_str(&format!(
+            r#"<item id="c{n}" href="text/chapter{n}.xhtml" media-type="application/xhtml+xml"/>"#
+        ));
+        spine.push_str(&format!(r#"<itemref idref="c{n}"/>"#));
+        toc.push_str(&format!(
+            r#"<li><a href="text/chapter{n}.xhtml">Chapter {n}</a><ol><li><a href="text/chapter{n}.xhtml#s{n}">Section {n}.1</a></li></ol></li>"#
+        ));
+        put(
+            &mut zip,
+            &format!("OEBPS/text/chapter{n}.xhtml"),
+            chapter_html(n).as_bytes(),
+        )?;
+    }
+    let opf = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Demo book</dc:title><dc:creator>e-reader</dc:creator><dc:language>en</dc:language></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="cover" href="images/cover.jpg" media-type="image/jpeg" properties="cover-image"/><item id="figure" href="images/figure.png" media-type="image/png"/>{manifest}</manifest><spine>{spine}</spine></package>"#
+    );
+    put(&mut zip, "OEBPS/content.opf", opf.as_bytes())?;
+    let nav = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol>{toc}</ol></nav></body></html>"#
+    );
+    put(&mut zip, "OEBPS/nav.xhtml", nav.as_bytes())?;
+    put(
+        &mut zip,
+        "OEBPS/images/cover.jpg",
+        &jpeg(&comic_page(0, 600, 900))?,
+    )?;
+    let mut figure = Vec::new();
+    webtoon_page(1, 400, 300)
+        .write_to(
+            &mut std::io::Cursor::new(&mut figure),
+            image::ImageFormat::Png,
+        )
+        .map_err(std::io::Error::other)?;
+    put(&mut zip, "OEBPS/images/figure.png", &figure)?;
+    zip.finish().map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+fn chapter_html(n: u32) -> String {
+    let mut body = format!("<h1>Chapter {n}</h1>");
+    for p in 0..14 {
+        if p == 4 {
+            body.push_str(&format!(r#"<h2 id="s{n}">Section {n}.1</h2>"#));
+        }
+        if p == 6 {
+            body.push_str("<ul><li>First point</li><li>Second <b>bold</b> point</li><li>Third <i>point</i></li></ul>");
+        }
+        if p == 8 {
+            body.push_str(&format!(
+                "<blockquote><p>{}</p></blockquote>",
+                filler_words(n * 1000 + p, 30)
+            ));
+        }
+        if p == 10 && n % 3 == 2 {
+            body.push_str(r#"<p><img src="../images/figure.png" alt=""/></p>"#);
+        }
+        let words = filler_words(n * 100 + p, 60 + (p as usize % 4) * 25);
+        body.push_str(&format!(
+            "<p>{}{} <em>emphasis</em> and <strong>strength</strong>.</p>",
+            if p == 2 {
+                format!("needle{n} ")
+            } else {
+                String::new()
+            },
+            words
+        ));
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter {n}</title><style>p {{ color: red; }}</style></head><body>{body}</body></html>"#
+    )
 }
 
 #[cfg(test)]

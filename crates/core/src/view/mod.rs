@@ -11,7 +11,7 @@ pub mod reader;
 pub mod tiles;
 pub mod turn;
 
-pub use anchor::Anchor;
+pub use anchor::{Anchor, ReflowMap};
 pub use control::NavKey;
 pub use display::{Display, PageDisplay, TurnDisplay};
 pub use reader::{Placed, ReaderView, Signal, ViewConfig};

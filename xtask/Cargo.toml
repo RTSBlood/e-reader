@@ -13,7 +13,9 @@ anyhow = "1.0.105"
 e-reader-core = { version = "0.1.0", path = "../crates/core", features = ["testkit"] }
 flate2 = "1.1.11"
 ico = "0.6.0"
+rars = { version = "0.13.4", default-features = false, features = ["write"] }
 resvg = { version = "0.51.0", default-features = false }
 sha2 = "0.11.3"
 tar = "0.4.47"
 ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default", "gzip"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

@@ -35,6 +35,91 @@ impl Anchor {
     }
 }
 
+/// Where the pages of a reflowable document start: converts between page
+/// positions and [`Anchor::Reflow`] positions.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReflowMap {
+    /// Chapter and first character of each page, in order.
+    pub starts: Vec<(u32, u32)>,
+    /// Characters of each chapter.
+    pub lengths: Vec<u32>,
+}
+
+impl ReflowMap {
+    /// Page showing character `offset` of chapter `section`.
+    pub fn page_of(&self, section: u32, offset: u32) -> usize {
+        self.starts
+            .partition_point(|&s| s <= (section, offset))
+            .saturating_sub(1)
+    }
+
+    /// First character after the page, or the end of its chapter.
+    fn page_end(&self, page: usize) -> u32 {
+        let (section, start) = self.starts[page];
+        match self.starts.get(page + 1) {
+            Some(&(next_section, next)) if next_section == section => next,
+            _ => self
+                .lengths
+                .get(section as usize)
+                .copied()
+                .unwrap_or(start)
+                .max(start),
+        }
+    }
+
+    /// Reflow position at fraction `frac` of the page.
+    pub fn to_reflow(&self, page: usize, frac: f32) -> Anchor {
+        let Some(&(section, start)) = self.starts.get(page) else {
+            return Anchor::Reflow {
+                section: 0,
+                offset: 0,
+            };
+        };
+        let span = self.page_end(page).saturating_sub(start) as f32;
+        Anchor::Reflow {
+            section,
+            offset: start + (span * frac.clamp(0.0, 1.0)) as u32,
+        }
+    }
+
+    /// Page and fraction of a position; a fixed one passes through.
+    pub fn to_fixed(&self, anchor: Anchor) -> (usize, f32) {
+        match anchor {
+            Anchor::Reflow { section, offset } if !self.starts.is_empty() => {
+                let page = self.page_of(section, offset);
+                let start = self.starts[page].1;
+                let span = self.page_end(page).saturating_sub(start).max(1) as f32;
+                (
+                    page,
+                    (offset.saturating_sub(start) as f32 / span).clamp(0.0, 1.0),
+                )
+            }
+            Anchor::Fixed { page, frac } => (page as usize, frac),
+            Anchor::Reflow { .. } => (0, 0.0),
+        }
+    }
+
+    /// Characters before the position over all characters of the book.
+    pub fn progress(&self, anchor: Anchor) -> f32 {
+        let Anchor::Reflow { section, offset } = anchor else {
+            return 0.0;
+        };
+        let total: u64 = self.lengths.iter().map(|&l| u64::from(l)).sum();
+        let before: u64 = self
+            .lengths
+            .iter()
+            .take(section as usize)
+            .map(|&l| u64::from(l))
+            .sum::<u64>()
+            + u64::from(offset);
+        if total == 0 {
+            0.0
+        } else {
+            (before as f64 / total as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,6 +136,46 @@ mod tests {
                 section: 2,
                 offset: 40
             }
+        );
+    }
+
+    #[test]
+    fn converts_reflow_positions() {
+        let map = ReflowMap {
+            starts: vec![(0, 0), (0, 100), (1, 0), (1, 50)],
+            lengths: vec![150, 80],
+        };
+        assert_eq!(map.page_of(0, 99), 0);
+        assert_eq!(map.page_of(0, 100), 1);
+        assert_eq!(map.page_of(1, 79), 3);
+        assert_eq!(
+            map.to_fixed(Anchor::Reflow {
+                section: 0,
+                offset: 125
+            }),
+            (1, 0.5)
+        );
+        assert_eq!(
+            map.to_reflow(1, 0.5),
+            Anchor::Reflow {
+                section: 0,
+                offset: 125
+            }
+        );
+        assert_eq!(
+            map.to_reflow(3, 1.0),
+            Anchor::Reflow {
+                section: 1,
+                offset: 80
+            }
+        );
+        assert!(
+            (map.progress(Anchor::Reflow {
+                section: 1,
+                offset: 0
+            }) - 150.0 / 230.0)
+                .abs()
+                < 1e-6
         );
     }
 

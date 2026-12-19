@@ -297,6 +297,13 @@ pub struct FolderSource {
     files: Vec<PathBuf>,
 }
 
+impl FolderSource {
+    /// Pages in the given order.
+    pub fn new(files: Vec<PathBuf>) -> Self {
+        FolderSource { files }
+    }
+}
+
 impl PageSource for FolderSource {
     fn len(&self) -> usize {
         self.files.len()

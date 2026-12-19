@@ -36,6 +36,24 @@ pub enum WorkerEvent {
         info: DocInfo,
         sizes: Vec<PageSize>,
     },
+    /// Progress of a long opening (CBR extraction), from 0 to 1.
+    OpenProgress {
+        epoch: u64,
+        done: f32,
+    },
+    /// Progress of the pagination of a reflowable document.
+    LayoutProgress {
+        epoch: u64,
+        done: f32,
+    },
+    /// New pages of a reflowable document: sizes, (chapter, first character)
+    /// of each page and length of each chapter.
+    LayoutReady {
+        epoch: u64,
+        sizes: Vec<PageSize>,
+        starts: Vec<(u32, u32)>,
+        lengths: Vec<u32>,
+    },
     OpenFailed {
         epoch: u64,
         error: ErrorCode,
@@ -88,7 +106,7 @@ pub enum WorkerEvent {
 }
 
 /// Receives the events; called on the document thread.
-pub type EventSink = Box<dyn Fn(WorkerEvent) + Send>;
+pub type EventSink = Box<dyn Fn(WorkerEvent) + Send + Sync>;
 
 /// State of the document thread, lent to jobs.
 pub struct DocState {
@@ -132,6 +150,10 @@ enum Control {
     },
     Close {
         epoch: u64,
+    },
+    Relayout {
+        epoch: u64,
+        params: crate::document::LayoutParams,
     },
 }
 
@@ -224,7 +246,7 @@ impl Worker {
         let thread_shared = shared.clone();
         let thread = std::thread::Builder::new()
             .name("documents".into())
-            .spawn(move || run(&thread_shared, ctx, &sink))?;
+            .spawn(move || run(&thread_shared, ctx, Arc::new(sink)))?;
         Ok(Worker {
             shared,
             thread: Some(thread),
@@ -247,6 +269,16 @@ impl Worker {
                 path,
                 password,
             });
+        });
+        epoch
+    }
+
+    /// Paginates the open reflowable document again; returns the new epoch.
+    pub fn relayout(&self, params: crate::document::LayoutParams) -> u64 {
+        let epoch = self.shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.push(|q| {
+            q.drop_document_work();
+            q.control.push_back(Control::Relayout { epoch, params });
         });
         epoch
     }
@@ -305,7 +337,7 @@ impl Drop for Worker {
     }
 }
 
-fn run(shared: &Shared, ctx: OpenContext, sink: &EventSink) {
+fn run(shared: &Shared, ctx: OpenContext, sink: Arc<EventSink>) {
     let mut state = DocState {
         ctx,
         doc: None,
@@ -332,7 +364,7 @@ fn run(shared: &Shared, ctx: OpenContext, sink: &EventSink) {
         };
         match task {
             Task::Control(control) => {
-                guarded(|| control_task(shared, &mut state, control, &emit), || {})
+                guarded(|| control_task(shared, &mut state, control, &sink), || {})
             }
             Task::Tile(key) => {
                 if key.epoch == state.epoch {
@@ -377,12 +409,8 @@ fn guarded<T>(f: impl FnOnce() -> T, fallback: impl FnOnce() -> T) -> T {
     }
 }
 
-fn control_task(
-    shared: &Shared,
-    state: &mut DocState,
-    control: Control,
-    emit: &dyn Fn(WorkerEvent),
-) {
+fn control_task(shared: &Shared, state: &mut DocState, control: Control, sink: &Arc<EventSink>) {
+    let emit = |event: WorkerEvent| sink(event);
     match control {
         Control::Open {
             epoch,
@@ -392,7 +420,13 @@ fn control_task(
             state.doc = None;
             state.epoch = epoch;
             log::debug!("opening {}", path.display());
-            match document::open(&path, &mut state.ctx, password.as_deref()) {
+            let progress_sink = sink.clone();
+            state.ctx.progress = Some(Box::new(move |done| {
+                progress_sink(WorkerEvent::OpenProgress { epoch, done })
+            }));
+            let opened = document::open(&path, &mut state.ctx, password.as_deref());
+            state.ctx.progress = None;
+            match opened {
                 Ok(doc) => {
                     let sizes = (0..doc.page_count())
                         .map(|i| doc.page_size(i))
@@ -424,6 +458,59 @@ fn control_task(
             state.doc = None;
             state.epoch = epoch;
         }
+        Control::Relayout { epoch, params } => {
+            state.epoch = epoch;
+            let Some(doc) = state.doc.as_mut() else {
+                return;
+            };
+            match doc.relayout(&params) {
+                Ok(_) => shared
+                    .lock()
+                    .interactive
+                    .push_front(Box::new(Paginate { epoch })),
+                Err(err) => emit(WorkerEvent::OpenFailed {
+                    epoch,
+                    error: err.code(),
+                }),
+            }
+        }
+    }
+}
+
+/// Paginates a reflowable document a slice at a time.
+struct Paginate {
+    epoch: u64,
+}
+
+impl Job for Paginate {
+    fn run(
+        &mut self,
+        state: &mut DocState,
+        deadline: Instant,
+        emit: &dyn Fn(WorkerEvent),
+    ) -> Progress {
+        if state.epoch != self.epoch {
+            return Progress::Done;
+        }
+        let Some(doc) = state.doc.as_mut() else {
+            return Progress::Done;
+        };
+        if let Some(done) = doc.layout_step(deadline) {
+            emit(WorkerEvent::LayoutProgress {
+                epoch: self.epoch,
+                done,
+            });
+            return Progress::Again;
+        }
+        let sizes = (0..doc.page_count()).map(|i| doc.page_size(i)).collect();
+        let crate::view::ReflowMap { starts, lengths } = doc.page_starts().unwrap_or_default();
+        emit(WorkerEvent::LayoutReady {
+            epoch: self.epoch,
+            sizes,
+            starts,
+            lengths,
+        });
+        Progress::Done
     }
 }
 
