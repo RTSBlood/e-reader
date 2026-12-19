@@ -355,7 +355,7 @@ fn stage_assets(root: &Path, release: bool) -> Result<()> {
 }
 
 /// Checks the packaged APK: page alignment of the native libraries (needed
-/// on 16 KiB page devices) and no network permission.
+/// on 16 KiB page devices), no network permission, and no Android backup.
 fn check_apk(root: &Path, tools: &Toolchain, abi: &Abi, profile: &str, apk: &Path) -> Result<()> {
     if abi.is_64_bit {
         let libs = [
@@ -403,7 +403,37 @@ fn check_apk(root: &Path, tools: &Toolchain, abi: &Abi, profile: &str, apk: &Pat
     if permissions.contains("android.permission.INTERNET") {
         bail!("{} asks for the network permission", apk.display());
     }
+    let out = Command::new(&aapt2)
+        .args(["dump", "xmltree", "--file", "AndroidManifest.xml"])
+        .arg(apk)
+        .output()
+        .with_context(|| format!("failed to start {}", aapt2.display()))?;
+    if !out.status.success() {
+        bail!("aapt2 could not read the manifest of {}", apk.display());
+    }
+    let manifest = String::from_utf8_lossy(&out.stdout);
+    if !keeps_data_on_device(&manifest) {
+        bail!(
+            "{} lets Android back up or transfer the app's data: the manifest needs \
+             allowBackup=\"false\" and dataExtractionRules",
+            apk.display()
+        );
+    }
     Ok(())
+}
+
+/// True when the manifest dump of `aapt2 dump xmltree` turns off Android
+/// backup and sets the data extraction rules (device-to-device transfer).
+fn keeps_data_on_device(manifest: &str) -> bool {
+    let attribute = |name: &str| {
+        manifest
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("A: ") && l.contains(&format!("android:{name}(")))
+            .and_then(|l| l.rsplit_once('=').map(|(_, value)| value.to_owned()))
+    };
+    attribute("allowBackup").as_deref() == Some("false")
+        && attribute("dataExtractionRules").is_some_and(|v| v.starts_with('@'))
 }
 
 fn readelf(tools: &Toolchain, flags: &str, lib: &Path) -> Result<String> {
@@ -452,6 +482,25 @@ mod tests {
         assert_eq!(version_code("2.0.0-rc.1").unwrap(), 2_000_000);
         assert!(version_code("1.2").is_err());
         assert!(version_code("1.1000.0").is_err());
+    }
+
+    #[test]
+    fn backup_check_reads_the_manifest_dump() {
+        const NS: &str = "http://schemas.android.com/apk/res/android";
+        let dump = |backup: &str, rules: bool| {
+            let mut s = format!(
+                "N: android={NS} (line=5)\n  E: manifest (line=5)\n    E: application (line=18)\n\
+                 \x20     A: {NS}:allowBackup(0x01010280)={backup}\n"
+            );
+            if rules {
+                s += &format!("      A: {NS}:dataExtractionRules(0x0101063e)=@0x7f040000\n");
+            }
+            s
+        };
+        assert!(keeps_data_on_device(&dump("false", true)));
+        assert!(!keeps_data_on_device(&dump("true", true)));
+        assert!(!keeps_data_on_device(&dump("false", false)));
+        assert!(!keeps_data_on_device("E: application (line=18)\n"));
     }
 
     #[test]

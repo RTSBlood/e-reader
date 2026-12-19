@@ -90,8 +90,10 @@ et l’ajoute à la bibliothèque.
 e-reader ne se connecte jamais au réseau : ni compte, ni télémétrie, ni
 recherche de mises à jour. L’application Android n’a même pas l’autorisation
 `INTERNET`. Les réglages, la bibliothèque et les positions de lecture restent
-sur votre appareil. Les journaux ne contiennent jamais le texte de vos
-documents, et les chemins de fichiers n’y figurent qu’au niveau de débogage.
+sur votre appareil : sous Android, ils sont exclus de la sauvegarde du système
+et des transferts vers un nouveau téléphone. Les journaux ne contiennent
+jamais le texte de vos documents, et les chemins de fichiers n’y figurent
+qu’au niveau de débogage.
 
 ## Compiler depuis les sources
 

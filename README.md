@@ -86,8 +86,10 @@ line, `e-reader <file>` opens a book directly and adds it to the library.
 
 e-reader never connects to the network: no account, no telemetry, no update
 check. The Android app does not even have the `INTERNET` permission. Settings,
-the library and reading positions stay on your device. Logs never contain the
-text of your documents, and file paths only appear at the debug level.
+the library and reading positions stay on your device: on Android they are
+left out of the system backup and of transfers to a new phone. Logs never
+contain the text of your documents, and file paths only appear at the debug
+level.
 
 ## Building from source
 

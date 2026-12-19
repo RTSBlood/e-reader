@@ -13,9 +13,13 @@
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="29" />
 
+    <!-- The app's data stays on the device: no Android backup, and no
+         device-to-device transfer (res/xml/data_extraction_rules.xml). -->
     <application
         android:label="e-reader"
         android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:requestLegacyExternalStorage="true">
 
         <activity
