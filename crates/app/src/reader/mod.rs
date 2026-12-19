@@ -5,20 +5,21 @@ mod ui;
 
 pub use ui::nav_key;
 
+use crate::models::sync;
 use crate::{PageRectData, PointerPhase, ReaderStatus, ReaderUi, TileData, TurnKind};
 use e_reader_core::cache::{LruCache, budgets};
 use e_reader_core::document::{DocInfo, ErrorCode};
 use e_reader_core::geometry::{PageSize, RectF};
-use e_reader_core::settings::{ReadingMode, Settings};
+use e_reader_core::settings::{Direction, Fit, ReadingMode, Settings};
 use e_reader_core::view::tiles::TileKey;
-use e_reader_core::view::{NavKey, ReaderView, Signal};
+use e_reader_core::view::{Anchor, NavKey, ReaderView, Signal};
 use e_reader_core::worker::Worker;
 use slint::{Image, VecModel};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
-use ui::{default_mode, page_data, set_turn, sync, tile_data, ui_error, view_config};
+use ui::{default_mode, page_data, set_turn, tile_data, ui_error, view_config};
 
 /// New tiles shown per frame, to spread the cost of texture uploads.
 const TILES_PER_FRAME: usize = 2;
@@ -33,8 +34,32 @@ pub enum PageTone {
     Dark,
 }
 
+/// What the library remembers of a book for the reader.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BookState {
+    pub position: Option<Anchor>,
+    pub mode: Option<ReadingMode>,
+    pub direction: Option<Direction>,
+    pub fit: Option<Fit>,
+}
+
+impl BookState {
+    /// The settings with the choices made for this book.
+    fn apply(&self, settings: &Settings) -> Settings {
+        let mut settings = settings.clone();
+        if let Some(direction) = self.direction {
+            settings.reading_direction = direction;
+        }
+        if let Some(fit) = self.fit {
+            settings.paged_fit = fit;
+        }
+        settings
+    }
+}
+
 struct Session {
     path: PathBuf,
+    book: BookState,
     epoch: u64,
     info: Option<DocInfo>,
     view: Option<ReaderView>,
@@ -109,7 +134,7 @@ impl Reader {
         self.session.is_some()
     }
 
-    pub fn open(&mut self, worker: &Worker, path: PathBuf) {
+    pub fn open(&mut self, worker: &Worker, path: PathBuf, book: BookState) {
         self.close(worker);
         let epoch = worker.open(path.clone(), None);
         let title = path
@@ -118,6 +143,7 @@ impl Reader {
             .unwrap_or_default();
         self.session = Some(Session {
             path,
+            book,
             epoch,
             info: None,
             view: None,
@@ -175,9 +201,17 @@ impl Reader {
         let Some(session) = self.session.as_mut().filter(|s| s.epoch == epoch) else {
             return;
         };
-        let (mode, guessed) = default_mode(&info, &sizes, settings);
-        let cfg = view_config(&info, mode, settings, tone);
-        session.view = Some(ReaderView::new(cfg, sizes, viewport, scale, epoch));
+        let settings = session.book.apply(settings);
+        let (mode, guessed) = match session.book.mode {
+            Some(mode) => (mode, false),
+            None => default_mode(&info, &sizes, &settings),
+        };
+        let cfg = view_config(&info, mode, &settings, tone);
+        let mut view = ReaderView::new(cfg, sizes, viewport, scale, epoch);
+        if let Some(anchor) = session.book.position {
+            view.restore(anchor);
+        }
+        session.view = Some(view);
         session.mode_guessed = guessed;
         let title = info.title.clone().unwrap_or_else(|| {
             session
@@ -190,8 +224,27 @@ impl Reader {
         self.with_ui(|ui| {
             ui.set_status(ReaderStatus::Ready);
             ui.set_title(title.into());
+            ui.set_dimmer(settings.dimmer);
         });
         self.refresh(Instant::now());
+    }
+
+    /// Reading position, progress (0 to 1) and page count of the open document.
+    pub fn position(&self) -> Option<(Anchor, f32, u32)> {
+        let view = self.view()?;
+        let anchor = view.anchor();
+        let count = view.page_count();
+        let progress = match anchor {
+            Anchor::Fixed { page, frac } if count > 1 => {
+                ((page as f32 + frac) / (count - 1) as f32).clamp(0.0, 1.0)
+            }
+            _ => 1.0,
+        };
+        Some((anchor, progress, count as u32))
+    }
+
+    pub fn mode(&self) -> Option<ReadingMode> {
+        self.view().map(|v| v.config().mode)
     }
 
     pub fn open_failed(&mut self, epoch: u64, error: ErrorCode) {
@@ -224,8 +277,9 @@ impl Reader {
             if let Some(info) = &session.info {
                 let all: Vec<PageSize> =
                     (0..view.page_count()).map(|i| view.page_size(i)).collect();
-                let (mode, _) = default_mode(info, &all, settings);
-                view.set_config(view_config(info, mode, settings, tone));
+                let settings = session.book.apply(settings);
+                let (mode, _) = default_mode(info, &all, &settings);
+                view.set_config(view_config(info, mode, &settings, tone));
             }
         }
         self.refresh(Instant::now());
@@ -250,7 +304,8 @@ impl Reader {
             return;
         };
         let mode = view.config().mode;
-        view.set_config(view_config(info, mode, settings, tone));
+        let settings = session.book.apply(settings);
+        view.set_config(view_config(info, mode, &settings, tone));
         self.with_ui(|ui| ui.set_dimmer(settings.dimmer));
         self.refresh(Instant::now());
     }
@@ -267,7 +322,9 @@ impl Reader {
             ReadingMode::Paged => ReadingMode::Scroll,
             ReadingMode::Scroll => ReadingMode::Paged,
         };
-        view.set_config(view_config(info, mode, settings, tone));
+        session.book.mode = Some(mode);
+        let settings = session.book.apply(settings);
+        view.set_config(view_config(info, mode, &settings, tone));
         self.refresh(Instant::now());
     }
 

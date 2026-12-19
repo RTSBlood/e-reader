@@ -237,7 +237,7 @@ export component ListRow inherits Rectangle {
     callback clicked();
     callback long-pressed();
 
-    min-height: subtitle == "" ? 48px : 60px;
+    height: subtitle == "" ? 48px : 60px;
     background: clickable && touch.pressed ? Theme.pressed : clickable && touch.has-hover ? Theme.hover : transparent;
     accessible-role: list-item;
     accessible-label: title;
@@ -262,6 +262,7 @@ export component ListRow inherits Rectangle {
                 font-size: Theme.text-m;
                 color: root.dimmed ? Theme.text-secondary : Theme.text;
                 overflow: elide;
+                horizontal-stretch: 1;
             }
             if root.subtitle != "": Text {
                 text: root.subtitle;
@@ -321,6 +322,7 @@ export component TextField inherits Rectangle {
         padding-left: Theme.space-m;
         padding-right: Theme.space-m;
         input := TextInput {
+            accessible-role: none;
             text <=> root.text;
             input-type: root.input-type;
             font-size: Theme.text-m;

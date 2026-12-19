@@ -1,0 +1,179 @@
+// The built-in file browser.
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { IconButton, TextButton, ListRow } from "widgets.slint";
+import { BookFormat, Formats } from "library.slint";
+
+export enum PlaceKind { home, documents, downloads, drive, internal, card }
+
+export struct Place {
+    kind: PlaceKind,
+    // Drive letter or volume name, when the kind needs one.
+    name: string,
+}
+
+export struct BrowserEntry {
+    name: string,
+    folder: bool,
+    format: BookFormat,
+    // Megabytes.
+    size: float,
+}
+
+export global BrowserUi {
+    in property <string> path;
+    in property <[Place]> places;
+    in property <[BrowserEntry]> entries;
+    in property <bool> can-go-up;
+    in property <bool> has-images;
+    in property <bool> failed;
+
+    callback width-changed(width: length);
+    callback open-place(index: int);
+    callback open-entry(index: int);
+    callback go-up();
+    callback close();
+    callback add-folder();
+    callback open-folder-as-book();
+
+    public pure function place-label(place: Place) -> string {
+        if (place.kind == PlaceKind.home) {
+            return @tr("Home");
+        }
+        if (place.kind == PlaceKind.documents) {
+            return @tr("Documents");
+        }
+        if (place.kind == PlaceKind.downloads) {
+            return @tr("Downloads");
+        }
+        if (place.kind == PlaceKind.internal) {
+            return @tr("Internal storage");
+        }
+        if (place.kind == PlaceKind.card) {
+            return @tr("SD card {}", place.name);
+        }
+        return place.name;
+    }
+}
+
+component Chip inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+    border-radius: 18px;
+    background: touch.pressed ? Theme.pressed : Theme.surface;
+    border-width: 1px;
+    border-color: Theme.divider;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { clicked(); }
+    HorizontalLayout {
+        padding-left: Theme.space-m;
+        padding-right: Theme.space-m;
+        Text {
+            text: root.text;
+            font-size: Theme.text-s;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component BrowserScreen inherits Rectangle {
+    background: Theme.bg;
+
+    VerticalLayout {
+        Rectangle {
+            height: Theme.bar-height;
+            background: Theme.surface;
+            HorizontalLayout {
+                padding-left: Theme.space-xs;
+                padding-right: Theme.space-xs;
+                spacing: Theme.space-xs;
+                IconButton {
+                    icon: @image-url("icons/arrow-up.svg");
+                    label: @tr("Parent folder");
+                    enabled: BrowserUi.can-go-up;
+                    clicked => { BrowserUi.go-up(); }
+                }
+                path-text := Text {
+                    text: BrowserUi.path;
+                    font-size: Theme.text-s;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                    changed width => { BrowserUi.width-changed(self.width); }
+                    init => { BrowserUi.width-changed(self.width); }
+                }
+                IconButton {
+                    icon: @image-url("icons/x.svg");
+                    label: @tr("Close");
+                    clicked => { BrowserUi.close(); }
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.divider;
+            }
+        }
+
+        Flickable {
+            height: 52px;
+            content-width: places.preferred-width;
+            content-height: 52px;
+            places := HorizontalLayout {
+                width: self.preferred-width;
+                height: 52px;
+                padding: Theme.space-s;
+                padding-left: Theme.space-l;
+                spacing: Theme.space-s;
+                for place[index] in BrowserUi.places: Chip {
+                    text: BrowserUi.place-label(place);
+                    clicked => { BrowserUi.open-place(index); }
+                }
+            }
+        }
+
+        if BrowserUi.failed: Text {
+            text: @tr("This folder cannot be read.");
+            font-size: Theme.text-s;
+            color: Theme.text-secondary;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            vertical-stretch: 1;
+        }
+        if !BrowserUi.failed: ListView {
+            vertical-stretch: 1;
+            for entry[index] in BrowserUi.entries: ListRow {
+                icon: entry.folder ? @image-url("icons/folder.svg") : @image-url("icons/file.svg");
+                title: entry.name;
+                trailing: entry.folder ? "" : Formats.label(entry.format) + " · " + @tr("{} MB", round(entry.size * 10) / 10);
+                clicked => { BrowserUi.open-entry(index); }
+            }
+        }
+
+        Rectangle {
+            height: bottom.preferred-height;
+            background: Theme.surface;
+            bottom := HorizontalLayout {
+                padding: Theme.space-s;
+                padding-left: Theme.space-l;
+                spacing: Theme.space-s;
+                alignment: end;
+                if BrowserUi.has-images: TextButton {
+                    text: @tr("Open this folder as an image book");
+                    clicked => { BrowserUi.open-folder-as-book(); }
+                }
+                TextButton {
+                    text: @tr("Add this folder to the library");
+                    primary: true;
+                    clicked => { BrowserUi.add-folder(); }
+                }
+            }
+        }
+    }
+}

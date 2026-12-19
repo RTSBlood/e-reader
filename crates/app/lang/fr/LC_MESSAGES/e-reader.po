@@ -90,3 +90,87 @@ msgstr "Le moteur PDF est absent : les fichiers PDF ne peuvent pas être ouvert
 
 msgid "The file could not be read."
 msgstr "Le fichier n’a pas pu être lu."
+
+msgid "Missing"
+msgstr "Introuvable"
+
+msgid "Continue reading"
+msgstr "Reprendre la lecture"
+
+msgid "{}% read"
+msgstr "{} % lu"
+
+msgid "Continue"
+msgstr "Continuer"
+
+msgid "Filter by title or author"
+msgstr "Filtrer par titre ou auteur"
+
+msgid "Sort by"
+msgstr "Trier par"
+
+msgid "Recent"
+msgstr "Récents"
+
+msgid "Title"
+msgstr "Titre"
+
+msgid "Date added"
+msgstr "Date d’ajout"
+
+msgid "Information"
+msgstr "Informations"
+
+msgid "Mark as unread"
+msgstr "Marquer comme non lu"
+
+msgid "Remove from library"
+msgstr "Retirer de la bibliothèque"
+
+msgid "The file stays on the device"
+msgstr "Le fichier reste sur l’appareil"
+
+msgid "Format"
+msgstr "Format"
+
+msgid "Size"
+msgstr "Taille"
+
+msgid "{} MB"
+msgstr "{} Mo"
+
+msgid "Pages"
+msgstr "Pages"
+
+msgid "Location"
+msgstr "Emplacement"
+
+msgid "Close"
+msgstr "Fermer"
+
+msgid "Home"
+msgstr "Dossier personnel"
+
+msgid "Documents"
+msgstr "Documents"
+
+msgid "Downloads"
+msgstr "Téléchargements"
+
+msgid "Internal storage"
+msgstr "Stockage interne"
+
+msgid "SD card {}"
+msgstr "Carte SD {}"
+
+msgid "Parent folder"
+msgstr "Dossier parent"
+
+msgid "This folder cannot be read."
+msgstr "Ce dossier ne peut pas être lu."
+
+msgid "Open this folder as an image book"
+msgstr "Ouvrir ce dossier comme livre d’images"
+
+msgid "Add this folder to the library"
+msgstr "Ajouter ce dossier à la bibliothèque"

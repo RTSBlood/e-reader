@@ -5,7 +5,9 @@ use crate::app::App;
 use crate::{AppUi, Screen};
 use anyhow::{Context, Result, anyhow, bail};
 use e_reader_core::settings::{Direction, Language, PageTransition, ReadingMode, ThemeSetting};
+use e_reader_core::testkit;
 use e_reader_core::view::turn::TurnDir;
+use e_reader_core::worker::{DocState, Job, Progress, WorkerEvent};
 use slint::ComponentHandle;
 use std::cell::Cell;
 use std::ffi::OsString;
@@ -35,6 +37,10 @@ pub struct Options {
     pub scroll_test: Option<f64>,
     /// Shows the reader overlay.
     pub overlay: bool,
+    /// Generates the demonstration documents in the data folder and adds them.
+    pub seed_demo: bool,
+    /// Adds a folder to the library, as the file browser would.
+    pub add_folder: Option<PathBuf>,
 }
 
 impl Options {
@@ -55,6 +61,10 @@ impl Options {
             }
             if arg_str == "--overlay" {
                 options.overlay = true;
+                continue;
+            }
+            if arg_str == "--seed-demo" {
+                options.seed_demo = true;
                 continue;
             }
             let value = args
@@ -92,6 +102,7 @@ impl Options {
                 }
                 "--page" => options.page = Some(value.parse()?),
                 "--scroll-test" => options.scroll_test = Some(value.parse()?),
+                "--add-folder" => options.add_folder = Some(PathBuf::from(value)),
                 "--zoom" => options.zoom = Some(value.parse()?),
                 "--mode" => {
                     options.mode = Some(match value.as_str() {
@@ -164,6 +175,14 @@ pub fn install(app: &Rc<App>, options: &Options) -> Result<()> {
     if let Some(screen) = options.screen {
         window.global::<AppUi>().set_screen(screen);
     }
+    if options.seed_demo {
+        app.submit_job(Box::new(SeedDemo {
+            dir: app.data_dir().join("demo"),
+        }));
+    }
+    if let Some(folder) = &options.add_folder {
+        app.add_folder(folder.clone());
+    }
     if options.tick_test {
         tick_test(app);
     } else if let Some(seconds) = options.scroll_test {
@@ -215,13 +234,73 @@ fn apply_setup(app: &Rc<App>, setup: ReaderSetup) -> bool {
     true
 }
 
+/// Writes the demonstration documents on the document thread, which owns
+/// the PDF engine.
+struct SeedDemo {
+    dir: PathBuf,
+}
+
+/// The books written by [`SeedDemo`].
+pub struct SeededDemo(pub Vec<PathBuf>);
+
+impl Job for SeedDemo {
+    fn run(&mut self, state: &mut DocState, _: Instant, emit: &dyn Fn(WorkerEvent)) -> Progress {
+        let books = if self.dir.join("Demo webtoon").is_dir() {
+            Ok(vec![
+                self.dir.join("Demo document.pdf"),
+                self.dir.join("Demo comic.cbz"),
+                self.dir.join("Demo webtoon"),
+            ])
+        } else {
+            state
+                .ctx
+                .pdf_engine()
+                .and_then(|engine| testkit::write_demo(engine, &self.dir))
+        };
+        match books {
+            Ok(books) => emit(WorkerEvent::JobDone {
+                epoch: state.epoch,
+                result: Box::new(SeededDemo(books)),
+            }),
+            Err(err) => eprintln!("cannot write the demonstration documents: {err}"),
+        }
+        Progress::Done
+    }
+}
+
+/// Adds the seeded books to the library.
+pub fn job_done(app: &Rc<App>, result: Box<dyn std::any::Any + Send>) {
+    if let Ok(seeded) = result.downcast::<SeededDemo>() {
+        for book in seeded.0 {
+            app.add_path(book);
+        }
+    }
+}
+
 /// Counts frame callbacks for 2 s of animation, then for 2 s of rest.
+/// Starts one second after launch, once the window is fully shown.
 fn tick_test(app: &Rc<App>) {
+    let weak = Rc::downgrade(app);
+    slint::Timer::single_shot(Duration::from_secs(1), move || {
+        if let Some(app) = weak.upgrade() {
+            measure_ticks(&app);
+        }
+    });
+}
+
+fn measure_ticks(app: &Rc<App>) {
     let frames = Rc::new(Cell::new(0u32));
+    let longest = Rc::new(Cell::new(Duration::ZERO));
     let start = Instant::now();
     let counter = frames.clone();
+    let gap = longest.clone();
+    let mut last = start;
     app.animate(move |now| {
+        if counter.get() > 0 {
+            gap.set(gap.get().max(now - last));
+        }
         counter.set(counter.get() + 1);
+        last = now;
         now - start < Duration::from_secs(2)
     });
     let busy = Rc::new(Cell::new(0u32));
@@ -234,8 +313,9 @@ fn tick_test(app: &Rc<App>) {
     });
     slint::Timer::single_shot(rest_start + Duration::from_secs(2), move || {
         println!(
-            "tick-test: {:.1} frames/s while animating, {} frames in 2 s at rest",
+            "tick-test: {:.1} frames/s while animating (longest gap {} ms), {} frames in 2 s at rest",
             busy.get() as f32 / 2.0,
+            longest.get().as_millis(),
             frames.get()
         );
         let _ = slint::quit_event_loop();
@@ -292,6 +372,7 @@ fn scroll_test(app: &Rc<App>, duration: Duration) {
 fn snapshot_when_ready(app: &Rc<App>, path: PathBuf, setup: ReaderSetup) {
     let start = Instant::now();
     let mut pending_setup = Some(setup);
+    let mut settled_polls = 0;
     let weak = Rc::downgrade(app);
     let timer = Rc::new(slint::Timer::default());
     let keep = timer.clone();
@@ -310,7 +391,13 @@ fn snapshot_when_ready(app: &Rc<App>, path: PathBuf, setup: ReaderSetup) {
                 }
             }
             let elapsed = start.elapsed();
-            if elapsed < min_wait || (!app.is_settled() && elapsed < SNAPSHOT_TIMEOUT) {
+            // Events may still be on their way: wait for two quiet polls in a row.
+            settled_polls = if app.is_settled() {
+                settled_polls + 1
+            } else {
+                0
+            };
+            if elapsed < min_wait || (settled_polls < 2 && elapsed < SNAPSHOT_TIMEOUT) {
                 return;
             }
             keep.stop();

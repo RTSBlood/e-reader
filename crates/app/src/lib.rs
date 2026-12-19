@@ -1,9 +1,12 @@
 //! e-reader application: user interface and platform code.
 
 mod app;
+mod browser_ui;
 #[cfg(feature = "devtools")]
 mod devtools;
+mod library_ui;
 mod logging;
+mod models;
 mod platform;
 mod reader;
 

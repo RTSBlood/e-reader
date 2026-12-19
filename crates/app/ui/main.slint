@@ -2,12 +2,13 @@ import { Theme, ThemeChoice, ThemeKind } from "theme.slint";
 import { AppUi, Screen, Notice } from "app.slint";
 import { FrameTicker } from "ticker.slint";
 import { Toast } from "widgets.slint";
-import { LibraryScreen, LibraryUi } from "library.slint";
+import { LibraryScreen, LibraryUi, BookCard, BookFormat, BookInfo } from "library.slint";
+import { BrowserScreen, BrowserUi, BrowserEntry, Place, PlaceKind } from "browser.slint";
 import { SettingsScreen, SettingsUi } from "settings.slint";
 import { ReaderScreen, ReaderUi, PageRectData, TileData, TurnKind, ReaderStatus, PointerPhase } from "reader.slint";
 import { DocError } from "errors.slint";
 
-export { Theme, ThemeChoice, ThemeKind, AppUi, Screen, Notice, LibraryUi, SettingsUi, ReaderUi, PageRectData, TileData, TurnKind, ReaderStatus, PointerPhase, DocError }
+export { Theme, ThemeChoice, ThemeKind, AppUi, Screen, Notice, LibraryUi, BookCard, BookFormat, BookInfo, BrowserUi, BrowserEntry, Place, PlaceKind, SettingsUi, ReaderUi, PageRectData, TileData, TurnKind, ReaderStatus, PointerPhase, DocError }
 
 export component AppWindow inherits Window {
     title: "e-reader";
@@ -44,6 +45,7 @@ export component AppWindow inherits Window {
 
             if AppUi.screen == Screen.library: LibraryScreen { }
             if AppUi.screen == Screen.settings: SettingsScreen { }
+            if AppUi.screen == Screen.browser: BrowserScreen { }
             if AppUi.screen == Screen.reader: reader := ReaderScreen {
                 init => { self.take-focus(); }
             }

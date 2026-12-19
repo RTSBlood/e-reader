@@ -7,7 +7,7 @@ use e_reader_core::filters::PageFilter;
 use e_reader_core::geometry::{PageSize, RectF};
 use e_reader_core::settings::{ImageModeSetting, ReadingMode, Settings};
 use e_reader_core::view::{Display, NavKey, ViewConfig};
-use slint::{Image, Model, VecModel};
+use slint::Image;
 
 /// Reading mode at the first opening of a book, and whether it is a guess
 /// that measured page sizes may revise.
@@ -129,23 +129,6 @@ pub(super) fn set_turn(ui: &ReaderUi<'_>, display: &Display, scale: f32) {
     ui.set_flap_shadow_width(l(curl.flap_shadow.width));
     ui.set_flap_shadow_alpha(curl.flap_shadow.alpha as f32);
     ui.set_turn(TurnKind::Curl);
-}
-
-/// Updates only the rows that change.
-pub(super) fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
-    let old = model.row_count();
-    for (i, row) in rows.iter().enumerate() {
-        if i < old {
-            if model.row_data(i).as_ref() != Some(row) {
-                model.set_row_data(i, row.clone());
-            }
-        } else {
-            model.push(row.clone());
-        }
-    }
-    for i in (rows.len()..old).rev() {
-        model.remove(i);
-    }
 }
 
 /// Navigation key for a Slint key text, if it is one.

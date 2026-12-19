@@ -1,11 +1,266 @@
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { IconButton, TextButton } from "widgets.slint";
+import { IconButton, TextButton, TextField, Segmented, Dialog, ListRow } from "widgets.slint";
+
+export enum BookFormat { pdf, epub, cbz, cbr, img }
+
+export struct BookCard {
+    id: string,
+    x: length,
+    y: length,
+    title: string,
+    format: BookFormat,
+    progress: float,
+    cover: image,
+    has-cover: bool,
+    missing: bool,
+}
+
+export struct BookInfo {
+    title: string,
+    format: BookFormat,
+    // Megabytes.
+    size: float,
+    pages: int,
+    location: string,
+    missing: bool,
+}
+
+export global Formats {
+    public pure function label(format: BookFormat) -> string {
+        if (format == BookFormat.pdf) {
+            return "PDF";
+        }
+        if (format == BookFormat.epub) {
+            return "EPUB";
+        }
+        if (format == BookFormat.cbz) {
+            return "CBZ";
+        }
+        if (format == BookFormat.cbr) {
+            return "CBR";
+        }
+        return "IMG";
+    }
+}
 
 export global LibraryUi {
     in property <bool> empty: true;
+    in property <[BookCard]> cards;
+    in property <length> card-width: 120px;
+    in property <length> card-height: 232px;
+    in property <length> content-height;
+    in property <length> resume-height;
+    in property <int> sort;
 
+    // The Resume card.
+    in property <bool> has-resume;
+    in property <string> resume-title;
+    in property <float> resume-progress;
+    in property <image> resume-cover;
+    in property <bool> resume-has-cover;
+    in property <BookFormat> resume-format;
+
+    // Context menu and information dialog of one book.
+    in property <bool> menu-open;
+    in property <bool> info-open;
+    in property <BookInfo> info;
+
+    callback viewport(width: length, height: length, offset: length);
+    callback open(id: string);
+    callback menu(id: string);
+    callback filter-changed(text: string);
+    callback sort-changed(index: int);
+    callback resume();
     callback add-books();
     callback open-settings();
+    callback menu-info();
+    callback menu-unread();
+    callback menu-remove();
+    callback close-menu();
+}
+
+component Cover inherits Rectangle {
+    in property <image> source;
+    in property <bool> has-source;
+    in property <BookFormat> format;
+    in property <bool> missing;
+    border-radius: Theme.radius-s;
+    clip: true;
+    background: Theme.divider;
+
+    if root.has-source: Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.source;
+        image-fit: cover;
+        opacity: root.missing ? 0.4 : 1;
+    }
+    if !root.has-source: Image {
+        width: 40%;
+        height: self.width;
+        source: @image-url("icons/book-open.svg");
+        colorize: Theme.text-secondary;
+        opacity: 0.6;
+    }
+    Rectangle {
+        x: 6px;
+        y: 6px;
+        width: tag.preferred-width + 10px;
+        height: 18px;
+        border-radius: 4px;
+        background: #000000A0;
+        tag := Text {
+            text: Formats.label(root.format);
+            font-size: 10px;
+            font-weight: 700;
+            color: #FFFFFF;
+        }
+    }
+}
+
+component ProgressLine inherits Rectangle {
+    in property <float> progress;
+    height: 3px;
+    border-radius: 1.5px;
+    background: Theme.divider;
+    Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.progress, 0, 1);
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
+}
+
+component Card inherits Rectangle {
+    in property <BookCard> book;
+    callback activated();
+    callback menu();
+
+    accessible-role: button;
+    accessible-label: book.title;
+    accessible-description: book.missing ? @tr("Missing") : "";
+    accessible-action-default => { activated(); }
+
+    VerticalLayout {
+        spacing: 6px;
+        Cover {
+            height: root.width * 1.5;
+            source: root.book.cover;
+            has-source: root.book.has-cover;
+            format: root.book.format;
+            missing: root.book.missing;
+        }
+        Text {
+            text: root.book.title;
+            font-size: Theme.text-s;
+            color: root.book.missing ? Theme.text-secondary : Theme.text;
+            wrap: word-wrap;
+            overflow: elide;
+            height: 36px;
+            vertical-alignment: top;
+        }
+        if root.book.missing: Text {
+            text: @tr("Missing");
+            font-size: Theme.text-xs;
+            color: Theme.text-secondary;
+        }
+        if !root.book.missing: ProgressLine {
+            progress: root.book.progress;
+        }
+    }
+
+    touch := TouchArea {
+        property <bool> long-fired;
+        clicked => {
+            if (!self.long-fired) {
+                root.activated();
+            }
+        }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                self.long-fired = false;
+                if (event.button == PointerEventButton.right) {
+                    root.menu();
+                }
+            }
+        }
+    }
+    // A long press opens the menu.
+    Timer {
+        interval: 550ms;
+        running: touch.pressed && !touch.long-fired;
+        triggered => {
+            touch.long-fired = true;
+            root.menu();
+        }
+    }
+}
+
+component ResumeCard inherits Rectangle {
+    background: Theme.surface;
+    border-radius: Theme.radius-m;
+    drop-shadow-blur: 4px;
+    drop-shadow-color: #00000018;
+
+    HorizontalLayout {
+        padding: Theme.space-m;
+        spacing: Theme.space-l;
+        Cover {
+            width: 56px;
+            height: 84px;
+            source: LibraryUi.resume-cover;
+            has-source: LibraryUi.resume-has-cover;
+            format: LibraryUi.resume-format;
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: Theme.space-xs;
+            Text {
+                text: @tr("Continue reading");
+                font-size: Theme.text-xs;
+                font-weight: 700;
+                color: Theme.accent;
+            }
+            Text {
+                text: LibraryUi.resume-title;
+                font-size: Theme.text-m;
+                font-weight: 600;
+                color: Theme.text;
+                overflow: elide;
+            }
+            Text {
+                text: @tr("{}% read", round(LibraryUi.resume-progress * 100));
+                font-size: Theme.text-xs;
+                color: Theme.text-secondary;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            TextButton {
+                text: @tr("Continue");
+                primary: true;
+                clicked => { LibraryUi.resume(); }
+            }
+        }
+    }
+}
+
+component InfoLine inherits VerticalLayout {
+    in property <string> name;
+    in property <string> value;
+    spacing: 2px;
+    Text {
+        text: root.name;
+        font-size: Theme.text-xs;
+        color: Theme.text-secondary;
+    }
+    Text {
+        text: root.value;
+        font-size: Theme.text-s;
+        color: Theme.text;
+        wrap: word-wrap;
+    }
 }
 
 export component LibraryScreen inherits Rectangle {
@@ -18,14 +273,22 @@ export component LibraryScreen inherits Rectangle {
             HorizontalLayout {
                 padding-left: Theme.space-l;
                 padding-right: Theme.space-xs;
-                spacing: Theme.space-xs;
+                spacing: Theme.space-s;
                 Text {
                     text: "e-reader";
                     font-size: Theme.text-l;
                     font-weight: 700;
                     color: Theme.text;
                     vertical-alignment: center;
+                    horizontal-stretch: 0;
+                }
+                VerticalLayout {
+                    alignment: center;
                     horizontal-stretch: 1;
+                    TextField {
+                        placeholder: @tr("Filter by title or author");
+                        edited(text) => { LibraryUi.filter-changed(text); }
+                    }
                 }
                 IconButton {
                     icon: @image-url("icons/plus.svg");
@@ -42,6 +305,43 @@ export component LibraryScreen inherits Rectangle {
                 y: parent.height - 1px;
                 height: 1px;
                 background: Theme.divider;
+            }
+        }
+
+        if !LibraryUi.empty: HorizontalLayout {
+            padding-left: Theme.space-l;
+            padding-top: Theme.space-s;
+            padding-bottom: Theme.space-xs;
+            alignment: start;
+            Segmented {
+                label: @tr("Sort by");
+                options: [@tr("Recent"), @tr("Title"), @tr("Date added")];
+                current: LibraryUi.sort;
+                selected(i) => { LibraryUi.sort-changed(i); }
+            }
+        }
+
+        if !LibraryUi.empty: scroll := ScrollView {
+            content-height: LibraryUi.content-height;
+            changed content-y => { LibraryUi.viewport(self.visible-width, self.visible-height, -self.content-y); }
+            changed visible-width => { LibraryUi.viewport(self.visible-width, self.visible-height, -self.content-y); }
+            changed visible-height => { LibraryUi.viewport(self.visible-width, self.visible-height, -self.content-y); }
+            init => { LibraryUi.viewport(self.visible-width, self.visible-height, -self.content-y); }
+
+            if LibraryUi.has-resume: ResumeCard {
+                x: Theme.space-l;
+                y: Theme.space-s;
+                width: min(parent.width - 2 * Theme.space-l, 560px);
+                height: LibraryUi.resume-height - 2 * Theme.space-m;
+            }
+            for book in LibraryUi.cards: Card {
+                x: book.x;
+                y: book.y;
+                width: LibraryUi.card-width;
+                height: LibraryUi.card-height;
+                book: book;
+                activated => { LibraryUi.open(book.id); }
+                menu => { LibraryUi.menu(book.id); }
             }
         }
 
@@ -76,6 +376,55 @@ export component LibraryScreen inherits Rectangle {
                     primary: true;
                     clicked => { LibraryUi.add-books(); }
                 }
+            }
+        }
+    }
+
+    if LibraryUi.menu-open: Dialog {
+        title: LibraryUi.info.title;
+        dismissed => { LibraryUi.close-menu(); }
+        ListRow {
+            icon: @image-url("icons/info.svg");
+            title: @tr("Information");
+            clicked => { LibraryUi.menu-info(); }
+        }
+        ListRow {
+            icon: @image-url("icons/refresh-cw.svg");
+            title: @tr("Mark as unread");
+            clicked => { LibraryUi.menu-unread(); }
+        }
+        ListRow {
+            icon: @image-url("icons/trash.svg");
+            title: @tr("Remove from library");
+            subtitle: @tr("The file stays on the device");
+            clicked => { LibraryUi.menu-remove(); }
+        }
+    }
+
+    if LibraryUi.info-open: Dialog {
+        title: LibraryUi.info.title;
+        dismissed => { LibraryUi.close-menu(); }
+        InfoLine {
+            name: @tr("Format");
+            value: Formats.label(LibraryUi.info.format);
+        }
+        InfoLine {
+            name: @tr("Size");
+            value: @tr("{} MB", round(LibraryUi.info.size * 10) / 10);
+        }
+        InfoLine {
+            name: @tr("Pages");
+            value: LibraryUi.info.pages > 0 ? LibraryUi.info.pages : "–";
+        }
+        InfoLine {
+            name: @tr("Location");
+            value: LibraryUi.info.missing ? @tr("Missing") : LibraryUi.info.location;
+        }
+        HorizontalLayout {
+            alignment: end;
+            TextButton {
+                text: @tr("Close");
+                clicked => { LibraryUi.close-menu(); }
             }
         }
     }
