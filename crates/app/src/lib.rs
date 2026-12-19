@@ -39,9 +39,14 @@ fn android_main(app: slint::android::AndroidApp) {
     };
     if let Err(err) = slint::android::init_with_event_listener(app, listener) {
         log::error!("cannot start the interface: {err}");
-        return;
+        std::process::exit(1);
     }
     if let Err(err) = app::run(app::Launch { open: None }) {
         log::error!("{err:#}");
     }
+    // Everything is saved. Android may start the next activity in this same
+    // process, where the state of this run would remain (the activity handle,
+    // the PDF engine bound to the old document thread): leave the process so
+    // that every launch starts afresh.
+    std::process::exit(0);
 }
