@@ -25,6 +25,15 @@ export component AppWindow inherits Window {
 
     property <ThemeKind> theme-kind: Theme.kind;
     changed theme-kind => { AppUi.theme-changed(); }
+    // Keyboard shortcuts need a focused element: the reader takes the focus
+    // itself, the other screens leave it here.
+    forward-focus: keys;
+    property <Screen> screen: AppUi.screen;
+    changed screen => {
+        if (self.screen != Screen.reader) {
+            keys.focus();
+        }
+    }
 
     FrameTicker {
         running: AppUi.ticking;
@@ -36,6 +45,16 @@ export component AppWindow inherits Window {
             if (event.text == Key.Escape || event.text == Key.Back) {
                 AppUi.back();
                 return accept;
+            }
+            if (AppUi.screen == Screen.library && event.modifiers.control) {
+                if (event.text == "o" || event.text == "O") {
+                    LibraryUi.add-books();
+                    return accept;
+                }
+                if (event.text == ",") {
+                    LibraryUi.open-settings();
+                    return accept;
+                }
             }
             return reject;
         }
