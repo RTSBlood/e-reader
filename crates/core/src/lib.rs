@@ -14,3 +14,4 @@ pub mod settings;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod view;
+pub mod worker;
