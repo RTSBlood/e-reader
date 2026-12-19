@@ -1,0 +1,33 @@
+// Why a document cannot be shown, and what to tell the reader.
+
+export enum DocError { not-found, unsupported, corrupt, password-required, password-incorrect, drm, too-large, engine-missing, io }
+
+export global ErrorText {
+    public pure function message(error: DocError) -> string {
+        if (error == DocError.not-found) {
+            return @tr("This file cannot be found. It may have been moved or deleted.");
+        }
+        if (error == DocError.unsupported) {
+            return @tr("This file format is not supported.");
+        }
+        if (error == DocError.corrupt) {
+            return @tr("This file is damaged and cannot be read.");
+        }
+        if (error == DocError.password-required) {
+            return @tr("This document is protected by a password.");
+        }
+        if (error == DocError.password-incorrect) {
+            return @tr("The password is incorrect.");
+        }
+        if (error == DocError.drm) {
+            return @tr("This book is protected by DRM and cannot be opened.");
+        }
+        if (error == DocError.too-large) {
+            return @tr("This file is too large to be displayed.");
+        }
+        if (error == DocError.engine-missing) {
+            return @tr("The PDF engine is missing, so PDF files cannot be opened.");
+        }
+        return @tr("The file could not be read.");
+    }
+}

@@ -51,3 +51,42 @@ msgstr "Sépia"
 
 msgid "Dark"
 msgstr "Sombre"
+
+msgid "Opening…"
+msgstr "Ouverture…"
+
+msgid "Page by page"
+msgstr "Page par page"
+
+msgid "Continuous scrolling"
+msgstr "Défilement continu"
+
+msgid "Position"
+msgstr "Position"
+
+msgid "This file cannot be found. It may have been moved or deleted."
+msgstr "Ce fichier est introuvable. Il a peut-être été déplacé ou supprimé."
+
+msgid "This file format is not supported."
+msgstr "Ce format de fichier n’est pas pris en charge."
+
+msgid "This file is damaged and cannot be read."
+msgstr "Ce fichier est endommagé et ne peut pas être lu."
+
+msgid "This document is protected by a password."
+msgstr "Ce document est protégé par un mot de passe."
+
+msgid "The password is incorrect."
+msgstr "Le mot de passe est incorrect."
+
+msgid "This book is protected by DRM and cannot be opened."
+msgstr "Ce livre est protégé par des DRM et ne peut pas être ouvert."
+
+msgid "This file is too large to be displayed."
+msgstr "Ce fichier est trop volumineux pour être affiché."
+
+msgid "The PDF engine is missing, so PDF files cannot be opened."
+msgstr "Le moteur PDF est absent : les fichiers PDF ne peuvent pas être ouverts."
+
+msgid "The file could not be read."
+msgstr "Le fichier n’a pas pu être lu."

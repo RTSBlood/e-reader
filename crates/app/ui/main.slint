@@ -1,11 +1,13 @@
-import { Theme, ThemeChoice } from "theme.slint";
+import { Theme, ThemeChoice, ThemeKind } from "theme.slint";
 import { AppUi, Screen, Notice } from "app.slint";
 import { FrameTicker } from "ticker.slint";
 import { Toast } from "widgets.slint";
 import { LibraryScreen, LibraryUi } from "library.slint";
 import { SettingsScreen, SettingsUi } from "settings.slint";
+import { ReaderScreen, ReaderUi, PageRectData, TileData, TurnKind, ReaderStatus, PointerPhase } from "reader.slint";
+import { DocError } from "errors.slint";
 
-export { Theme, ThemeChoice, AppUi, Screen, Notice, LibraryUi, SettingsUi }
+export { Theme, ThemeChoice, ThemeKind, AppUi, Screen, Notice, LibraryUi, SettingsUi, ReaderUi, PageRectData, TileData, TurnKind, ReaderStatus, PointerPhase, DocError }
 
 export component AppWindow inherits Window {
     title: "e-reader";
@@ -16,6 +18,9 @@ export component AppWindow inherits Window {
     min-height: 480px;
     background: Theme.bg;
     default-font-size: Theme.text-m;
+
+    property <ThemeKind> theme-kind: Theme.kind;
+    changed theme-kind => { AppUi.theme-changed(); }
 
     FrameTicker {
         running: AppUi.ticking;
@@ -39,6 +44,9 @@ export component AppWindow inherits Window {
 
             if AppUi.screen == Screen.library: LibraryScreen { }
             if AppUi.screen == Screen.settings: SettingsScreen { }
+            if AppUi.screen == Screen.reader: reader := ReaderScreen {
+                init => { self.take-focus(); }
+            }
         }
     }
 

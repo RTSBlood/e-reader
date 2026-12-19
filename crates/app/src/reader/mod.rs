@@ -1,0 +1,531 @@
+//! Controller of the reader: links Slint input, the reader view of the core,
+//! the document thread and the tile cache.
+
+mod ui;
+
+pub use ui::nav_key;
+
+use crate::{PageRectData, PointerPhase, ReaderStatus, ReaderUi, TileData, TurnKind};
+use e_reader_core::cache::{LruCache, budgets};
+use e_reader_core::document::{DocInfo, ErrorCode};
+use e_reader_core::geometry::{PageSize, RectF};
+use e_reader_core::settings::{ReadingMode, Settings};
+use e_reader_core::view::tiles::TileKey;
+use e_reader_core::view::{NavKey, ReaderView, Signal};
+use e_reader_core::worker::Worker;
+use slint::{Image, VecModel};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Instant;
+use ui::{default_mode, page_data, set_turn, sync, tile_data, ui_error, view_config};
+
+/// New tiles shown per frame, to spread the cost of texture uploads.
+const TILES_PER_FRAME: usize = 2;
+/// Slint reports one wheel notch as this many logical pixels.
+const SLINT_NOTCH: f32 = 60.0;
+
+/// What the reader needs to know about the theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageTone {
+    Light,
+    Sepia,
+    Dark,
+}
+
+struct Session {
+    path: PathBuf,
+    epoch: u64,
+    info: Option<DocInfo>,
+    view: Option<ReaderView>,
+    /// The mode was guessed from the page sizes and may be revised once.
+    mode_guessed: bool,
+    arrived: VecDeque<(TileKey, Image)>,
+    requested: (Vec<TileKey>, Vec<TileKey>),
+}
+
+pub struct Reader {
+    ui: slint::Weak<crate::AppWindow>,
+    session: Option<Session>,
+    tiles: LruCache<TileKey, Image>,
+    /// Size of the reading area in logical pixels, and the scale factor.
+    area: (f32, f32),
+    scale: f32,
+    overlay: bool,
+    models: Models,
+}
+
+struct Models {
+    pages: Rc<VecModel<PageRectData>>,
+    tiles: Rc<VecModel<TileData>>,
+    old_tiles: Rc<VecModel<TileData>>,
+    under_pages: Rc<VecModel<PageRectData>>,
+    under_tiles: Rc<VecModel<TileData>>,
+}
+
+/// What the application must do after an input.
+#[derive(Debug, Default)]
+pub struct Reaction {
+    pub notice: Option<crate::Notice>,
+    pub animate: bool,
+}
+
+impl Reader {
+    pub fn new(window: &crate::AppWindow) -> Reader {
+        use slint::ComponentHandle;
+        let models = Models {
+            pages: Rc::new(VecModel::default()),
+            tiles: Rc::new(VecModel::default()),
+            old_tiles: Rc::new(VecModel::default()),
+            under_pages: Rc::new(VecModel::default()),
+            under_tiles: Rc::new(VecModel::default()),
+        };
+        let ui = window.global::<ReaderUi>();
+        ui.set_pages(models.pages.clone().into());
+        ui.set_tiles(models.tiles.clone().into());
+        ui.set_old_tiles(models.old_tiles.clone().into());
+        ui.set_under_pages(models.under_pages.clone().into());
+        ui.set_under_tiles(models.under_tiles.clone().into());
+        Reader {
+            ui: window.as_weak(),
+            session: None,
+            tiles: LruCache::new(budgets::TILES),
+            area: (0.0, 0.0),
+            scale: window.window().scale_factor(),
+            overlay: false,
+            models,
+        }
+    }
+
+    fn with_ui(&self, f: impl FnOnce(ReaderUi<'_>)) {
+        use slint::ComponentHandle;
+        if let Some(window) = self.ui.upgrade() {
+            f(window.global::<ReaderUi>());
+        }
+    }
+
+    #[cfg(feature = "devtools")]
+    pub fn is_open(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub fn open(&mut self, worker: &Worker, path: PathBuf) {
+        self.close(worker);
+        let epoch = worker.open(path.clone(), None);
+        let title = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.session = Some(Session {
+            path,
+            epoch,
+            info: None,
+            view: None,
+            mode_guessed: false,
+            arrived: VecDeque::new(),
+            requested: (Vec::new(), Vec::new()),
+        });
+        self.overlay = false;
+        self.with_ui(|ui| {
+            ui.set_status(ReaderStatus::Loading);
+            ui.set_title(title.into());
+            ui.set_page(0);
+            ui.set_page_count(0);
+            ui.set_overlay(false);
+        });
+        self.clear_models();
+    }
+
+    /// Closes the document and empties the caches.
+    pub fn close(&mut self, worker: &Worker) {
+        if self.session.take().is_some() {
+            worker.close();
+        }
+        self.tiles.clear();
+        self.clear_models();
+    }
+
+    fn clear_models(&self) {
+        self.models.pages.set_vec(Vec::new());
+        self.models.tiles.set_vec(Vec::new());
+        self.models.old_tiles.set_vec(Vec::new());
+        self.models.under_pages.set_vec(Vec::new());
+        self.models.under_tiles.set_vec(Vec::new());
+        self.with_ui(|ui| ui.set_turn(TurnKind::None));
+    }
+
+    fn viewport(&self) -> (u32, u32) {
+        let s = f64::from(self.scale);
+        (
+            (f64::from(self.area.0) * s).round().max(1.0) as u32,
+            (f64::from(self.area.1) * s).round().max(1.0) as u32,
+        )
+    }
+
+    pub fn opened(
+        &mut self,
+        epoch: u64,
+        info: DocInfo,
+        sizes: Vec<PageSize>,
+        settings: &Settings,
+        tone: PageTone,
+    ) {
+        let viewport = self.viewport();
+        let scale = f64::from(self.scale);
+        let Some(session) = self.session.as_mut().filter(|s| s.epoch == epoch) else {
+            return;
+        };
+        let (mode, guessed) = default_mode(&info, &sizes, settings);
+        let cfg = view_config(&info, mode, settings, tone);
+        session.view = Some(ReaderView::new(cfg, sizes, viewport, scale, epoch));
+        session.mode_guessed = guessed;
+        let title = info.title.clone().unwrap_or_else(|| {
+            session
+                .path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
+        session.info = Some(info);
+        self.with_ui(|ui| {
+            ui.set_status(ReaderStatus::Ready);
+            ui.set_title(title.into());
+        });
+        self.refresh(Instant::now());
+    }
+
+    pub fn open_failed(&mut self, epoch: u64, error: ErrorCode) {
+        if self.session.as_ref().is_none_or(|s| s.epoch != epoch) {
+            return;
+        }
+        self.with_ui(|ui| {
+            ui.set_status(ReaderStatus::Failed);
+            ui.set_error(ui_error(error));
+        });
+    }
+
+    pub fn sizes_changed(
+        &mut self,
+        epoch: u64,
+        sizes: &[(usize, PageSize)],
+        settings: &Settings,
+        tone: PageTone,
+    ) {
+        let Some(session) = self.session.as_mut().filter(|s| s.epoch == epoch) else {
+            return;
+        };
+        let Some(view) = session.view.as_mut() else {
+            return;
+        };
+        view.update_sizes(sizes);
+        // The automatic mode of image books is decided on measured pages.
+        if session.mode_guessed {
+            session.mode_guessed = false;
+            if let Some(info) = &session.info {
+                let all: Vec<PageSize> =
+                    (0..view.page_count()).map(|i| view.page_size(i)).collect();
+                let (mode, _) = default_mode(info, &all, settings);
+                view.set_config(view_config(info, mode, settings, tone));
+            }
+        }
+        self.refresh(Instant::now());
+    }
+
+    pub fn tile_ready(&mut self, key: TileKey, image: Image) -> bool {
+        match self.session.as_mut() {
+            Some(session) if session.epoch == key.epoch => {
+                session.arrived.push_back((key, image));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Settings changed: new layout, transition or filter.
+    pub fn apply_settings(&mut self, settings: &Settings, tone: PageTone) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let (Some(view), Some(info)) = (session.view.as_mut(), session.info.as_ref()) else {
+            return;
+        };
+        let mode = view.config().mode;
+        view.set_config(view_config(info, mode, settings, tone));
+        self.with_ui(|ui| ui.set_dimmer(settings.dimmer));
+        self.refresh(Instant::now());
+    }
+
+    pub fn toggle_mode(&mut self, settings: &Settings, tone: PageTone) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let (Some(view), Some(info)) = (session.view.as_mut(), session.info.as_ref()) else {
+            return;
+        };
+        session.mode_guessed = false;
+        let mode = match view.config().mode {
+            ReadingMode::Paged => ReadingMode::Scroll,
+            ReadingMode::Scroll => ReadingMode::Paged,
+        };
+        view.set_config(view_config(info, mode, settings, tone));
+        self.refresh(Instant::now());
+    }
+
+    pub fn resized(&mut self, width: f32, height: f32, scale: f32) {
+        self.area = (width, height);
+        self.scale = scale;
+        let viewport = self.viewport();
+        if let Some(view) = self.view_mut() {
+            view.resize(viewport, f64::from(scale));
+        }
+        self.refresh(Instant::now());
+    }
+
+    /// Whether the visible pages are fully drawn and nothing moves.
+    #[cfg(feature = "devtools")]
+    pub fn is_settled(&mut self) -> bool {
+        let Some(session) = self.session.as_ref() else {
+            return true;
+        };
+        let Some(view) = session.view.as_ref() else {
+            return false;
+        };
+        if !session.arrived.is_empty() || view.is_animating() {
+            return false;
+        }
+        let display = view.display(Instant::now());
+        display
+            .main
+            .iter()
+            .chain(&display.under)
+            .flat_map(|p| &p.tiles)
+            .all(|(k, _)| self.tiles.contains(k))
+    }
+
+    /// Applies the command-line checks of the reader (devtools).
+    #[cfg(feature = "devtools")]
+    pub fn view_for_checks(&mut self) -> Option<&mut ReaderView> {
+        self.view_mut()
+    }
+
+    fn view_mut(&mut self) -> Option<&mut ReaderView> {
+        self.session.as_mut().and_then(|s| s.view.as_mut())
+    }
+
+    pub fn view(&self) -> Option<&ReaderView> {
+        self.session.as_ref().and_then(|s| s.view.as_ref())
+    }
+
+    fn react(&mut self, signals: impl IntoIterator<Item = Signal>) -> Reaction {
+        let mut reaction = Reaction::default();
+        for signal in signals {
+            match signal {
+                Signal::ToggleOverlay => self.toggle_overlay(),
+                Signal::StartReached => reaction.notice = Some(crate::Notice::FirstPage),
+                Signal::EndReached => reaction.notice = Some(crate::Notice::LastPage),
+            }
+        }
+        reaction.animate = self.needs_frames();
+        self.refresh(Instant::now());
+        reaction
+    }
+
+    pub fn toggle_overlay(&mut self) {
+        self.overlay = !self.overlay;
+        let overlay = self.overlay;
+        self.with_ui(|ui| ui.set_overlay(overlay));
+    }
+
+    /// Hides the overlay; returns whether it was shown.
+    pub fn hide_overlay(&mut self) -> bool {
+        let shown = self.overlay;
+        if shown {
+            self.toggle_overlay();
+        }
+        shown
+    }
+
+    pub fn pointer(&mut self, phase: PointerPhase, x: f32, y: f32) -> Reaction {
+        let now = Instant::now();
+        let (x, y) = (f64::from(x * self.scale), f64::from(y * self.scale));
+        let signals = match self.view_mut() {
+            None => Vec::new(),
+            Some(view) => match phase {
+                PointerPhase::Down => {
+                    view.pointer_down(now, x, y);
+                    Vec::new()
+                }
+                PointerPhase::Move => view.pointer_moved(now, x, y),
+                PointerPhase::Up => view.pointer_up(now, x, y),
+                PointerPhase::Cancel => {
+                    view.pointer_cancel(now);
+                    Vec::new()
+                }
+            },
+        };
+        self.react(signals)
+    }
+
+    pub fn wheel(&mut self, dy: f32, ctrl: bool, x: f32, y: f32) -> Reaction {
+        // Whole multiples of a Slint notch come from a mouse wheel: give each
+        // notch its intended length. Other values are touchpad pixels.
+        let notches = dy / SLINT_NOTCH;
+        let delta = if dy != 0.0 && notches.fract() == 0.0 {
+            f64::from(notches) * e_reader_core::view::control::WHEEL_NOTCH
+        } else {
+            f64::from(dy)
+        };
+        let at = (f64::from(x * self.scale), f64::from(y * self.scale));
+        let signal = self
+            .view_mut()
+            .and_then(|view| view.wheel(Instant::now(), -delta, ctrl, at));
+        self.react(signal)
+    }
+
+    pub fn pinch(&mut self, phase: PointerPhase, scale: f32, x: f32, y: f32) -> Reaction {
+        let center = (f64::from(x * self.scale), f64::from(y * self.scale));
+        if let Some(view) = self.view_mut() {
+            match phase {
+                PointerPhase::Down => view.pinch_start(Instant::now(), center),
+                PointerPhase::Move => view.pinch_update(f64::from(scale), center),
+                PointerPhase::Up | PointerPhase::Cancel => view.pinch_end(),
+            }
+        }
+        self.react(None)
+    }
+
+    pub fn key(&mut self, key: NavKey) -> Reaction {
+        let signal = self
+            .view_mut()
+            .and_then(|view| view.key(Instant::now(), key));
+        self.react(signal)
+    }
+
+    pub fn seek(&mut self, page: usize) {
+        if let Some(view) = self.view_mut() {
+            view.goto(page);
+        }
+        self.refresh(Instant::now());
+    }
+
+    /// Resolves delayed gestures; returns the next deadline.
+    pub fn poll(&mut self) -> (Reaction, Option<Instant>) {
+        let signals = self
+            .view_mut()
+            .map(|view| view.poll(Instant::now()))
+            .unwrap_or_default();
+        let reaction = self.react(signals);
+        (reaction, self.deadline())
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.view().and_then(ReaderView::deadline)
+    }
+
+    pub fn needs_frames(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| {
+            !s.arrived.is_empty() || s.view.as_ref().is_some_and(ReaderView::is_animating)
+        })
+    }
+
+    /// One animation frame; returns whether more frames are needed.
+    pub fn frame(&mut self, now: Instant) -> bool {
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        if let Some(view) = session.view.as_mut() {
+            view.frame(now);
+        }
+        for _ in 0..TILES_PER_FRAME {
+            let Some((key, image)) = session.arrived.pop_front() else {
+                break;
+            };
+            self.tiles.insert(key, image, key.bytes());
+        }
+        self.refresh(now);
+        self.needs_frames()
+    }
+
+    /// Asks the document thread for the tiles that are still missing.
+    pub fn request_tiles(&mut self, worker: &Worker) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let Some(view) = session.view.as_ref() else {
+            return;
+        };
+        let (visible, preload) = view.wanted_tiles(Instant::now());
+        let missing = |keys: Vec<TileKey>| -> Vec<TileKey> {
+            keys.into_iter()
+                .filter(|k| !self.tiles.contains(k) && !session.arrived.iter().any(|(a, _)| a == k))
+                .collect()
+        };
+        let wanted = (missing(visible), missing(preload));
+        if wanted != session.requested {
+            worker.set_tiles(wanted.0.clone(), wanted.1.clone());
+            session.requested = wanted;
+        }
+        worker.set_current_page(view.current_page());
+    }
+
+    fn refresh(&mut self, now: Instant) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let Some(view) = session.view.as_mut() else {
+            return;
+        };
+        let display = view.display(now);
+        let all_ready = display
+            .main
+            .iter()
+            .flat_map(|p| &p.tiles)
+            .all(|(k, _)| self.tiles.contains(k));
+        if all_ready && !display.old.is_empty() {
+            view.drop_old_tiles();
+        }
+        let page = view.current_page() as i32 + 1;
+        let count = view.page_count() as i32;
+        let scroll = view.config().mode == ReadingMode::Scroll;
+        let scale = self.scale;
+        let tiles = &mut self.tiles;
+        let mut place = |list: &[(TileKey, RectF)]| -> Vec<TileData> {
+            list.iter()
+                .filter_map(|(key, rect)| {
+                    tiles
+                        .get(key)
+                        .map(|image| tile_data(rect, image.clone(), scale))
+                })
+                .collect()
+        };
+        let main_tiles: Vec<TileData> = display.main.iter().flat_map(|p| place(&p.tiles)).collect();
+        let under_tiles: Vec<TileData> =
+            display.under.iter().flat_map(|p| place(&p.tiles)).collect();
+        let old_tiles: Vec<TileData> = if all_ready {
+            Vec::new()
+        } else {
+            place(&display.old)
+        };
+        let pages: Vec<PageRectData> = display
+            .main
+            .iter()
+            .map(|p| page_data(&p.placed.rect, scale))
+            .collect();
+        let under_pages: Vec<PageRectData> = display
+            .under
+            .iter()
+            .map(|p| page_data(&p.placed.rect, scale))
+            .collect();
+        sync(&self.models.pages, pages);
+        sync(&self.models.tiles, main_tiles);
+        sync(&self.models.old_tiles, old_tiles);
+        sync(&self.models.under_pages, under_pages);
+        sync(&self.models.under_tiles, under_tiles);
+        self.with_ui(|ui| {
+            ui.set_page(page);
+            ui.set_page_count(count);
+            ui.set_scroll_mode(scroll);
+            set_turn(&ui, &display, scale);
+        });
+    }
+}

@@ -4,7 +4,8 @@
 use crate::app::App;
 use crate::{AppUi, Screen};
 use anyhow::{Context, Result, anyhow, bail};
-use e_reader_core::settings::{Language, ThemeSetting};
+use e_reader_core::settings::{Direction, Language, PageTransition, ReadingMode, ThemeSetting};
+use e_reader_core::view::turn::TurnDir;
 use slint::ComponentHandle;
 use std::cell::Cell;
 use std::ffi::OsString;
@@ -21,8 +22,19 @@ pub struct Options {
     pub screen: Option<Screen>,
     pub theme: Option<ThemeSetting>,
     pub lang: Option<Language>,
+    /// Page to show, from 1.
+    pub page: Option<usize>,
+    pub mode: Option<ReadingMode>,
+    pub zoom: Option<f64>,
+    /// Page turn frozen at a progress, for checking its drawing.
+    pub turn: Option<(PageTransition, f64)>,
+    pub direction: Option<Direction>,
     /// Measures the frame ticker instead of taking a snapshot.
     pub tick_test: bool,
+    /// Scrolls or turns pages for this many seconds and reports frame times.
+    pub scroll_test: Option<f64>,
+    /// Shows the reader overlay.
+    pub overlay: bool,
 }
 
 impl Options {
@@ -39,6 +51,10 @@ impl Options {
             }
             if arg_str == "--tick-test" {
                 options.tick_test = true;
+                continue;
+            }
+            if arg_str == "--overlay" {
+                options.overlay = true;
                 continue;
             }
             let value = args
@@ -74,6 +90,34 @@ impl Options {
                         _ => bail!("unknown language `{value}`"),
                     })
                 }
+                "--page" => options.page = Some(value.parse()?),
+                "--scroll-test" => options.scroll_test = Some(value.parse()?),
+                "--zoom" => options.zoom = Some(value.parse()?),
+                "--mode" => {
+                    options.mode = Some(match value.as_str() {
+                        "paged" => ReadingMode::Paged,
+                        "scroll" => ReadingMode::Scroll,
+                        _ => bail!("unknown mode `{value}`"),
+                    })
+                }
+                "--direction" => {
+                    options.direction = Some(match value.as_str() {
+                        "ltr" => Direction::Ltr,
+                        "rtl" => Direction::Rtl,
+                        _ => bail!("unknown direction `{value}`"),
+                    })
+                }
+                "--turn" => {
+                    let (kind, amount) = value
+                        .split_once(':')
+                        .ok_or_else(|| anyhow!("--turn takes curl:<fold> or slide:<p>"))?;
+                    let kind = match kind {
+                        "curl" => PageTransition::Curl,
+                        "slide" => PageTransition::Slide,
+                        _ => bail!("unknown transition `{kind}`"),
+                    };
+                    options.turn = Some((kind, amount.parse()?));
+                }
                 _ => bail!("unknown option `{arg_str}`"),
             }
         }
@@ -103,16 +147,72 @@ pub fn install(app: &Rc<App>, options: &Options) -> Result<()> {
         if let Some(lang) = options.lang {
             s.language = lang;
         }
+        if let Some(mode) = options.mode {
+            s.default_mode_documents = mode;
+            s.default_mode_images = match mode {
+                ReadingMode::Paged => e_reader_core::settings::ImageModeSetting::Paged,
+                ReadingMode::Scroll => e_reader_core::settings::ImageModeSetting::Scroll,
+            };
+        }
+        if let Some(direction) = options.direction {
+            s.reading_direction = direction;
+        }
+        if let Some((transition, _)) = options.turn {
+            s.page_transition = transition;
+        }
     });
     if let Some(screen) = options.screen {
         window.global::<AppUi>().set_screen(screen);
     }
     if options.tick_test {
         tick_test(app);
+    } else if let Some(seconds) = options.scroll_test {
+        scroll_test(app, Duration::from_secs_f64(seconds));
     } else if let Some(path) = &options.snapshot {
-        snapshot_when_ready(app, path.clone());
+        let setup = ReaderSetup {
+            page: options.page,
+            zoom: options.zoom,
+            turn: options.turn.map(|t| t.1),
+            overlay: options.overlay,
+        };
+        snapshot_when_ready(app, path.clone(), setup);
     }
     Ok(())
+}
+
+/// Reader state to reach before the snapshot, once the document is open.
+#[derive(Clone, Copy)]
+struct ReaderSetup {
+    page: Option<usize>,
+    zoom: Option<f64>,
+    turn: Option<f64>,
+    overlay: bool,
+}
+
+/// Applies `setup` once the reader shows the document; returns whether done.
+fn apply_setup(app: &Rc<App>, setup: ReaderSetup) -> bool {
+    let mut reader = app.reader().borrow_mut();
+    if !reader.is_open() {
+        return true;
+    }
+    let Some(view) = reader.view_for_checks() else {
+        return false;
+    };
+    if let Some(page) = setup.page {
+        view.goto(page.saturating_sub(1));
+    }
+    if let Some(zoom) = setup.zoom {
+        view.set_zoom(zoom);
+    }
+    if let Some(progress) = setup.turn {
+        view.preview_turn(TurnDir::Forward, progress);
+    }
+    if setup.overlay {
+        reader.toggle_overlay();
+    }
+    drop(reader);
+    app.after_reader_input(crate::reader::Reaction::default());
+    true
 }
 
 /// Counts frame callbacks for 2 s of animation, then for 2 s of rest.
@@ -142,8 +242,56 @@ fn tick_test(app: &Rc<App>) {
     });
 }
 
-fn snapshot_when_ready(app: &Rc<App>, path: PathBuf) {
+/// Scrolls continuously (scroll mode) or turns a page every 400 ms (paged
+/// mode), then prints the frame intervals seen by the interface thread.
+fn scroll_test(app: &Rc<App>, duration: Duration) {
+    let weak = Rc::downgrade(app);
+    let mut started: Option<Instant> = None;
+    let mut last = Instant::now();
+    let mut last_turn = Instant::now();
+    let mut intervals: Vec<f64> = Vec::new();
+    app.animate(move |now| {
+        let Some(app) = weak.upgrade() else { return false };
+        let mut reader = app.reader().borrow_mut();
+        let ready = reader.view_for_checks().is_some();
+        if !ready {
+            return true;
+        }
+        let start = *started.get_or_insert(now);
+        intervals.push(now.duration_since(last).as_secs_f64() * 1000.0);
+        last = now;
+        let scroll = reader.view_for_checks().is_some_and(|v| v.config().mode == ReadingMode::Scroll);
+        let reaction = if scroll {
+            reader.wheel(-40.0, false, 100.0, 100.0)
+        } else if now.duration_since(last_turn) > Duration::from_millis(400) {
+            last_turn = now;
+            reader.key(e_reader_core::view::NavKey::PageDown)
+        } else {
+            crate::reader::Reaction::default()
+        };
+        drop(reader);
+        app.after_reader_input(reaction);
+        if now.duration_since(start) < duration {
+            return true;
+        }
+        intervals.remove(0);
+        intervals.sort_by(f64::total_cmp);
+        let n = intervals.len().max(1);
+        let late = intervals.iter().filter(|&&ms| ms > 25.0).count();
+        println!(
+            "scroll-test: {n} frames, median {:.1} ms, p99 {:.1} ms, max {:.1} ms, {late} frames over 25 ms",
+            intervals[n / 2],
+            intervals[(n * 99 / 100).min(n - 1)],
+            intervals[n - 1]
+        );
+        let _ = slint::quit_event_loop();
+        false
+    });
+}
+
+fn snapshot_when_ready(app: &Rc<App>, path: PathBuf, setup: ReaderSetup) {
     let start = Instant::now();
+    let mut pending_setup = Some(setup);
     let weak = Rc::downgrade(app);
     let timer = Rc::new(slint::Timer::default());
     let keep = timer.clone();
@@ -154,6 +302,13 @@ fn snapshot_when_ready(app: &Rc<App>, path: PathBuf) {
         Duration::from_millis(50),
         move || {
             let Some(app) = weak.upgrade() else { return };
+            if let Some(setup) = pending_setup {
+                if apply_setup(&app, setup) {
+                    pending_setup = None;
+                } else if start.elapsed() < SNAPSHOT_TIMEOUT {
+                    return;
+                }
+            }
             let elapsed = start.elapsed();
             if elapsed < min_wait || (!app.is_settled() && elapsed < SNAPSHOT_TIMEOUT) {
                 return;

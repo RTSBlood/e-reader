@@ -4,6 +4,8 @@ mod app;
 #[cfg(feature = "devtools")]
 mod devtools;
 mod logging;
+mod platform;
+mod reader;
 
 slint::include_modules!();
 

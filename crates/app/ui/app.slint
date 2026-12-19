@@ -13,6 +13,8 @@ export global AppUi {
     in property <bool> notice-shown;
 
     callback frame();
+    // The effective theme changed (setting or system).
+    callback theme-changed();
     // Back button or Escape; Rust decides what closes.
     callback back();
 

@@ -28,6 +28,7 @@ log = "0.4.35"
 sys-locale = "0.3.2"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+directories = "6.0.0"
 slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "accessibility"] }
 
 [target.'cfg(target_os = "android")'.dependencies]

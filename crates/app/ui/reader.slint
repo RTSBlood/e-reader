@@ -1,0 +1,324 @@
+// The reading screen. Slint draws what Rust computed and forwards raw input.
+import { Theme } from "theme.slint";
+import { IconButton, Slider } from "widgets.slint";
+import { DocError, ErrorText } from "errors.slint";
+
+export struct PageRectData {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+}
+
+export struct TileData {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    image: image,
+}
+
+export enum TurnKind { none, curl, slide }
+
+export enum ReaderStatus { loading, ready, failed }
+
+export enum PointerPhase { down, move, up, cancel }
+
+export global ReaderUi {
+    in property <ReaderStatus> status;
+    in property <DocError> error;
+    in property <string> title;
+    in property <int> page;
+    in property <int> page-count;
+    in property <bool> overlay;
+    in property <bool> scroll-mode;
+    in property <float> dimmer;
+
+    // Main layer: pages, stretched tiles of the previous zoom, tiles.
+    in property <[PageRectData]> pages;
+    in property <[TileData]> old-tiles;
+    in property <[TileData]> tiles;
+    // Layer under a page being turned.
+    in property <[PageRectData]> under-pages;
+    in property <[TileData]> under-tiles;
+
+    // Page turn: geometry computed by Rust, in reading-area coordinates.
+    in property <TurnKind> turn;
+    in property <bool> rtl;
+    in property <length> top-x;
+    in property <length> top-y;
+    in property <length> top-width;
+    in property <length> top-height;
+    in property <length> flat-x;
+    in property <length> flat-width;
+    in property <length> under-shadow-x;
+    in property <length> under-shadow-width;
+    in property <float> under-shadow-alpha;
+    in property <length> flap-x;
+    in property <length> flap-width;
+    in property <length> flap-shadow-x;
+    in property <length> flap-shadow-width;
+    in property <float> flap-shadow-alpha;
+
+    callback resized(width: length, height: length);
+    callback pointer(phase: PointerPhase, x: length, y: length);
+    callback secondary-click();
+    callback wheel(dx: length, dy: length, ctrl: bool, x: length, y: length);
+    callback pinch(phase: PointerPhase, scale: float, x: length, y: length);
+    callback key(text: string, ctrl: bool, shift: bool) -> bool;
+    callback back();
+    callback toggle-mode();
+    callback seek(page: int);
+}
+
+// Fills its parent; children use reading-area coordinates.
+component PageLayer {
+    x: 0;
+    y: 0;
+    in property <[PageRectData]> pages;
+    in property <[TileData]> old-tiles;
+    in property <[TileData]> tiles;
+
+    for page in pages: Rectangle {
+        x: page.x;
+        y: page.y;
+        width: page.width;
+        height: page.height;
+        background: Theme.page;
+    }
+    for tile in old-tiles: Image {
+        x: tile.x;
+        y: tile.y;
+        width: tile.width;
+        height: tile.height;
+        source: tile.image;
+        image-fit: fill;
+    }
+    for tile in tiles: Image {
+        x: tile.x;
+        y: tile.y;
+        width: tile.width;
+        height: tile.height;
+        source: tile.image;
+        image-fit: fill;
+    }
+}
+
+// The flat part of the page on top during a curl, clipped at the crease.
+component TopLayer inherits Rectangle {
+    in property <length> clip-x;
+    in property <length> clip-width;
+    x: clip-x;
+    width: clip-width;
+    y: 0;
+    clip: true;
+    PageLayer {
+        x: -root.clip-x;
+        width: root.width + root.clip-x;
+        height: root.height;
+        pages: ReaderUi.pages;
+        old-tiles: ReaderUi.old-tiles;
+        tiles: ReaderUi.tiles;
+    }
+}
+
+// Shadows and folded flap of the curl, inside the top page rectangle.
+component Curl inherits Rectangle {
+    x: ReaderUi.top-x;
+    y: ReaderUi.top-y;
+    width: ReaderUi.top-width;
+    height: ReaderUi.top-height;
+    clip: true;
+
+    Rectangle {
+        x: ReaderUi.under-shadow-x - ReaderUi.top-x;
+        width: ReaderUi.under-shadow-width;
+        background: @linear-gradient(ReaderUi.rtl ? 270deg : 90deg, #000000.with-alpha(ReaderUi.under-shadow-alpha) 0%, #00000000 100%);
+    }
+    Rectangle {
+        x: ReaderUi.flap-shadow-x - ReaderUi.top-x;
+        width: ReaderUi.flap-shadow-width;
+        background: @linear-gradient(ReaderUi.rtl ? 270deg : 90deg, #00000000 0%, #000000.with-alpha(ReaderUi.flap-shadow-alpha) 100%);
+    }
+    Rectangle {
+        x: ReaderUi.flap-x - ReaderUi.top-x;
+        width: ReaderUi.flap-width;
+        background: Theme.page-back;
+        Rectangle {
+            background: @linear-gradient(ReaderUi.rtl ? 270deg : 90deg,
+                #0000001A 0%, #00000000 12%, #FFFFFF2E 55%, #FFFFFF00 80%, #00000047 100%);
+        }
+    }
+}
+
+component OverlayBar inherits Rectangle {
+    background: Theme.surface;
+    drop-shadow-blur: 6px;
+    drop-shadow-color: #00000030;
+    // Swallows input so that it never reaches the page.
+    TouchArea { }
+}
+
+export component ReaderScreen inherits Rectangle {
+    background: Theme.reader-bg;
+
+    public function take-focus() {
+        keys.focus();
+    }
+
+    area := Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        clip: true;
+        changed width => { ReaderUi.resized(self.width, self.height); }
+        changed height => { ReaderUi.resized(self.width, self.height); }
+        init => { ReaderUi.resized(self.width, self.height); }
+
+        PageLayer {
+            pages: ReaderUi.under-pages;
+            tiles: ReaderUi.under-tiles;
+        }
+        if ReaderUi.turn == TurnKind.curl: TopLayer {
+            clip-x: ReaderUi.flat-x;
+            clip-width: ReaderUi.flat-width;
+            height: parent.height;
+        }
+        if ReaderUi.turn != TurnKind.curl: PageLayer {
+            pages: ReaderUi.pages;
+            old-tiles: ReaderUi.old-tiles;
+            tiles: ReaderUi.tiles;
+        }
+        if ReaderUi.turn == TurnKind.curl: Curl { }
+
+        Rectangle {
+            background: #000000;
+            opacity: ReaderUi.dimmer;
+        }
+
+        gestures := ScaleRotateGestureHandler {
+            started => { ReaderUi.pinch(PointerPhase.down, self.scale, self.center.x, self.center.y); }
+            updated => { ReaderUi.pinch(PointerPhase.move, self.scale, self.center.x, self.center.y); }
+            ended => { ReaderUi.pinch(PointerPhase.up, self.scale, self.center.x, self.center.y); }
+            cancelled => { ReaderUi.pinch(PointerPhase.cancel, self.scale, self.center.x, self.center.y); }
+
+            touch := TouchArea {
+                pointer-event(event) => {
+                    if (event.button == PointerEventButton.right) {
+                        if (event.kind == PointerEventKind.down) {
+                            ReaderUi.secondary-click();
+                        }
+                    } else if (event.kind == PointerEventKind.down) {
+                        keys.focus();
+                        ReaderUi.pointer(PointerPhase.down, self.mouse-x, self.mouse-y);
+                    } else if (event.kind == PointerEventKind.up) {
+                        ReaderUi.pointer(PointerPhase.up, self.mouse-x, self.mouse-y);
+                    } else if (event.kind == PointerEventKind.cancel) {
+                        ReaderUi.pointer(PointerPhase.cancel, self.mouse-x, self.mouse-y);
+                    }
+                }
+                moved => {
+                    ReaderUi.pointer(PointerPhase.move, self.mouse-x, self.mouse-y);
+                }
+                scroll-event(event) => {
+                    ReaderUi.wheel(event.delta-x, event.delta-y, event.modifiers.control, self.mouse-x, self.mouse-y);
+                    accept
+                }
+            }
+        }
+    }
+
+    if ReaderUi.status != ReaderStatus.ready: VerticalLayout {
+        alignment: center;
+        padding: Theme.space-xl;
+        spacing: Theme.space-m;
+        Text {
+            text: ReaderUi.status == ReaderStatus.loading ? @tr("Opening…") : ErrorText.message(ReaderUi.error);
+            font-size: Theme.text-m;
+            color: Theme.text;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (ReaderUi.key(event.text, event.modifiers.control, event.modifiers.shift)) {
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    top-bar := OverlayBar {
+        y: ReaderUi.overlay ? 0 : -self.height - 8px;
+        height: Theme.bar-height;
+        opacity: ReaderUi.overlay ? 1 : 0;
+        visible: self.opacity > 0;
+        animate y, opacity { duration: Theme.bar-anim; easing: ease-out; }
+
+        HorizontalLayout {
+            padding-left: Theme.space-xs;
+            padding-right: Theme.space-xs;
+            spacing: Theme.space-xs;
+            IconButton {
+                icon: @image-url("icons/arrow-left.svg");
+                label: @tr("Back");
+                clicked => { ReaderUi.back(); }
+            }
+            Text {
+                text: ReaderUi.title;
+                font-size: Theme.text-m;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            IconButton {
+                icon: ReaderUi.scroll-mode ? @image-url("icons/book-open.svg") : @image-url("icons/gallery-vertical.svg");
+                label: ReaderUi.scroll-mode ? @tr("Page by page") : @tr("Continuous scrolling");
+                clicked => { ReaderUi.toggle-mode(); }
+            }
+        }
+    }
+
+    bottom-bar := OverlayBar {
+        y: ReaderUi.overlay ? root.height - self.height : root.height + 8px;
+        height: 64px;
+        opacity: ReaderUi.overlay ? 1 : 0;
+        visible: self.opacity > 0;
+        animate y, opacity { duration: Theme.bar-anim; easing: ease-out; }
+
+        property <int> preview: -1;
+
+        HorizontalLayout {
+            padding-left: Theme.space-l;
+            padding-right: Theme.space-l;
+            spacing: Theme.space-m;
+            slider := Slider {
+                minimum: 1;
+                maximum: max(ReaderUi.page-count, 1);
+                step: 1;
+                value: ReaderUi.page;
+                label: @tr("Position");
+                enabled: ReaderUi.page-count > 1;
+                moved(value) => { bottom-bar.preview = round(value); }
+                released(value) => {
+                    bottom-bar.preview = -1;
+                    ReaderUi.seek(round(value));
+                }
+            }
+            Text {
+                text: (bottom-bar.preview >= 0 ? bottom-bar.preview : ReaderUi.page) + " / " + ReaderUi.page-count;
+                font-size: Theme.text-s;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+                min-width: 72px;
+                horizontal-alignment: right;
+            }
+        }
+    }
+}
