@@ -140,7 +140,9 @@ pub struct Settings {
     pub epub_margin: u32,
     pub epub_justify: bool,
     pub library_sort: LibrarySort,
+    #[serde(serialize_with = "crate::storage::paths_text")]
     pub library_folders: Vec<PathBuf>,
+    #[serde(serialize_with = "crate::storage::optional_path_text")]
     pub last_browser_dir: Option<PathBuf>,
     pub window_size: WindowSize,
 }

@@ -8,12 +8,14 @@ pub use ui::nav_key;
 
 use crate::models::sync;
 use crate::{
-    HighlightData, PageRectData, PointerPhase, ReaderStatus, ReaderUi, TileData, TurnKind,
+    FailedPageData, HighlightData, PageRectData, PointerPhase, ReaderStatus, ReaderUi, TileData,
+    TurnKind,
 };
 use e_reader_core::cache::{LruCache, budgets};
 use e_reader_core::document::LayoutParams;
 use e_reader_core::document::{DocInfo, ErrorCode};
 use e_reader_core::geometry::{PageSize, RectF, RectNorm};
+use e_reader_core::library::Book;
 use e_reader_core::settings::{Direction, Fit, ReadingMode, Settings};
 use e_reader_core::view::tiles::TileKey;
 use e_reader_core::view::{Anchor, NavKey, ReaderView, ReflowMap, Signal};
@@ -50,6 +52,15 @@ pub struct BookState {
 }
 
 impl BookState {
+    pub fn of(book: &Book) -> BookState {
+        BookState {
+            position: book.position,
+            mode: book.mode,
+            direction: book.direction,
+            fit: book.fit,
+        }
+    }
+
     /// The settings with the choices made for this book.
     fn apply(&self, settings: &Settings) -> Settings {
         let mut settings = settings.clone();
@@ -69,6 +80,10 @@ struct Session {
     /// Reflowable documents: the layout asked for, and where its pages start.
     layout: Option<LayoutParams>,
     reflow: Option<ReflowMap>,
+    /// The exact position (chapter and character) last asked for, and the
+    /// place in the view it became. Until the reader moves, a new layout
+    /// starts from it: page starts alone would slip back at every rotation.
+    placed: Option<(Anchor, Anchor)>,
     epoch: u64,
     info: Option<DocInfo>,
     view: Option<ReaderView>,
@@ -76,6 +91,8 @@ struct Session {
     mode_guessed: bool,
     arrived: VecDeque<(TileKey, Image)>,
     requested: (Vec<TileKey>, Vec<TileKey>),
+    /// Pages that cannot be drawn at a size, as (page, width, height).
+    failed: HashMap<(u32, u32, u32), ErrorCode>,
 }
 
 pub struct Reader {
@@ -99,6 +116,7 @@ struct Models {
     under_pages: Rc<VecModel<PageRectData>>,
     under_tiles: Rc<VecModel<TileData>>,
     highlights: Rc<VecModel<HighlightData>>,
+    failed: Rc<VecModel<FailedPageData>>,
 }
 
 /// What the application must do after an input.
@@ -118,6 +136,7 @@ impl Reader {
             under_pages: Rc::new(VecModel::default()),
             under_tiles: Rc::new(VecModel::default()),
             highlights: Rc::new(VecModel::default()),
+            failed: Rc::new(VecModel::default()),
         };
         let ui = window.global::<ReaderUi>();
         ui.set_pages(models.pages.clone().into());
@@ -126,6 +145,7 @@ impl Reader {
         ui.set_under_pages(models.under_pages.clone().into());
         ui.set_under_tiles(models.under_tiles.clone().into());
         ui.set_highlights(models.highlights.clone().into());
+        ui.set_failed_pages(models.failed.clone().into());
         Reader {
             ui: window.as_weak(),
             session: None,
@@ -163,12 +183,14 @@ impl Reader {
             book,
             layout: None,
             reflow: None,
+            placed: None,
             epoch,
             info: None,
             view: None,
             mode_guessed: false,
             arrived: VecDeque::new(),
             requested: (Vec::new(), Vec::new()),
+            failed: HashMap::new(),
         });
         self.overlay = false;
         self.with_ui(|ui| {
@@ -200,6 +222,7 @@ impl Reader {
         self.models.under_pages.set_vec(Vec::new());
         self.models.under_tiles.set_vec(Vec::new());
         self.models.highlights.set_vec(Vec::new());
+        self.models.failed.set_vec(Vec::new());
         self.with_ui(|ui| ui.set_turn(TurnKind::None));
     }
 
@@ -257,6 +280,7 @@ impl Reader {
 
     /// Jumps to `anchor` and marks the match there as the current one.
     pub fn go_to(&mut self, anchor: Anchor, hit: bool) {
+        let wanted = anchor;
         let anchor = self.to_fixed(anchor);
         if hit && let Anchor::Fixed { page, frac } = anchor {
             self.current_hit = Some((page as usize, frac));
@@ -277,6 +301,42 @@ impl Reader {
             } else {
                 view.restore(anchor);
             }
+        }
+        self.remember_place(wanted);
+        self.refresh(Instant::now());
+    }
+
+    /// The choices made for the open book.
+    pub fn book(&self) -> Option<&BookState> {
+        self.session.as_ref().map(|s| &s.book)
+    }
+
+    /// Takes the choices and the position of a book whose identity became
+    /// known after its opening. A reader who already moved stays there.
+    pub fn adopt(&mut self, book: BookState, settings: &Settings, tone: PageTone) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session.book == book {
+            return;
+        }
+        let position = book.position;
+        session.book = book;
+        let (Some(view), Some(info)) = (session.view.as_mut(), session.info.as_ref()) else {
+            // Still opening: the book is applied then.
+            return;
+        };
+        let moved = view.current_page() > 0;
+        if !info.caps.reflowable {
+            let mode = session.book.mode.unwrap_or(view.config().mode);
+            session.mode_guessed &= session.book.mode.is_none();
+            let settings = session.book.apply(settings);
+            view.set_config(view_config(info, mode, &settings, tone));
+        }
+        if let Some(position) = position
+            && !moved
+        {
+            self.go_to(position, false);
         }
         self.refresh(Instant::now());
     }
@@ -320,17 +380,20 @@ impl Reader {
             return;
         };
         let settings = session.book.apply(settings);
-        let (mode, guessed) = match session.book.mode {
-            Some(mode) => (mode, false),
-            None => default_mode(&info, &sizes, &settings),
-        };
-        let cfg = view_config(&info, mode, &settings, tone);
-        let mut view = ReaderView::new(cfg, sizes, viewport, scale, epoch);
-        if let Some(anchor) = session.book.position {
-            view.restore(anchor);
+        let reflowable = info.caps.reflowable;
+        if !reflowable {
+            let (mode, guessed) = match session.book.mode {
+                Some(mode) => (mode, false),
+                None => default_mode(&info, &sizes, &settings),
+            };
+            let cfg = view_config(&info, mode, &settings, tone);
+            let mut view = ReaderView::new(cfg, sizes, viewport, scale, epoch);
+            if let Some(anchor) = session.book.position {
+                view.restore(anchor);
+            }
+            session.view = Some(view);
+            session.mode_guessed = guessed;
         }
-        session.view = Some(view);
-        session.mode_guessed = guessed;
         let title = info.title.clone().unwrap_or_else(|| {
             session
                 .path
@@ -340,7 +403,11 @@ impl Reader {
         });
         session.info = Some(info);
         self.with_ui(|ui| {
-            ui.set_status(ReaderStatus::Ready);
+            // A reflowable document has no page before its layout: until
+            // then there is nothing to show, and no position to save.
+            if !reflowable {
+                ui.set_status(ReaderStatus::Ready);
+            }
             ui.set_title(title.into());
             ui.set_dimmer(settings.dimmer);
         });
@@ -438,26 +505,32 @@ impl Reader {
         self.refresh(Instant::now());
     }
 
-    pub fn toggle_mode(&mut self, settings: &Settings, tone: PageTone) {
-        let Some(session) = self.session.as_mut() else {
-            return;
+    /// Switches between pages and scrolling; returns the new mode.
+    pub fn toggle_mode(&mut self, settings: &Settings, tone: PageTone) -> Option<ReadingMode> {
+        let session = self.session.as_mut()?;
+        let info = session.info.as_ref()?;
+        // The view of a reflowable document may still be the one of the
+        // previous mode: its new layout is asked for by the application.
+        let view = session.view.as_mut().filter(|_| !info.caps.reflowable);
+        let current = match &view {
+            Some(view) => view.config().mode,
+            None if info.caps.reflowable => {
+                session.book.mode.unwrap_or(settings.default_mode_documents)
+            }
+            None => return None,
         };
-        let (Some(view), Some(info)) = (session.view.as_mut(), session.info.as_ref()) else {
-            return;
-        };
-        session.mode_guessed = false;
-        let mode = match view.config().mode {
+        let mode = match current {
             ReadingMode::Paged => ReadingMode::Scroll,
             ReadingMode::Scroll => ReadingMode::Paged,
         };
+        session.mode_guessed = false;
         session.book.mode = Some(mode);
-        if session.info.as_ref().is_some_and(|i| i.caps.reflowable) {
-            // The new mode needs a new layout, asked for by the application.
-            return;
+        if let Some(view) = view {
+            let settings = session.book.apply(settings);
+            view.set_config(view_config(info, mode, &settings, tone));
         }
-        let settings = session.book.apply(settings);
-        view.set_config(view_config(info, mode, &settings, tone));
         self.refresh(Instant::now());
+        Some(mode)
     }
 
     pub fn resized(&mut self, width: f32, height: f32, scale: f32) {
@@ -504,7 +577,7 @@ impl Reader {
             .iter()
             .chain(&display.under)
             .flat_map(|p| &p.tiles)
-            .all(|(k, _)| self.tiles.contains(k))
+            .all(|(k, _)| self.tiles.contains(k) || session.failed.contains_key(&page_key(k)))
     }
 
     /// Applies the command-line checks of the reader (devtools).
@@ -554,6 +627,8 @@ impl Reader {
         let now = Instant::now();
         let (x, y) = (f64::from(x * self.scale), f64::from(y * self.scale));
         let signals = match self.view_mut() {
+            // Opening, or failed: the menu has the way back.
+            None if phase == PointerPhase::Up => vec![Signal::ToggleOverlay],
             None => Vec::new(),
             Some(view) => match phase {
                 PointerPhase::Down => {
@@ -562,6 +637,10 @@ impl Reader {
                 }
                 PointerPhase::Move => view.pointer_moved(now, x, y),
                 PointerPhase::Up => view.pointer_up(now, x, y),
+                PointerPhase::SecondFinger => {
+                    view.second_finger(now);
+                    Vec::new()
+                }
                 PointerPhase::Cancel => {
                     view.pointer_cancel(now);
                     Vec::new()
@@ -593,7 +672,11 @@ impl Reader {
             match phase {
                 PointerPhase::Down => view.pinch_start(Instant::now(), center),
                 PointerPhase::Move => view.pinch_update(f64::from(scale), center),
-                PointerPhase::Up | PointerPhase::Cancel => view.pinch_end(),
+                PointerPhase::Up => view.pinch_end(),
+                PointerPhase::Cancel | PointerPhase::SecondFinger => {
+                    view.pinch_end();
+                    view.pointer_cancel(Instant::now());
+                }
             }
         }
         self.react(None)
@@ -660,9 +743,17 @@ impl Reader {
             return;
         };
         let (visible, preload) = view.wanted_tiles(Instant::now());
+        // What is on screen always fits, even strongly zoomed: evicting a
+        // visible tile would render it again without end.
+        let shown: usize = visible.iter().map(TileKey::bytes).sum();
+        self.tiles.set_budget(budgets::TILES.max(shown + shown / 8));
         let missing = |keys: Vec<TileKey>| -> Vec<TileKey> {
             keys.into_iter()
-                .filter(|k| !self.tiles.contains(k) && !session.arrived.iter().any(|(a, _)| a == k))
+                .filter(|k| {
+                    !self.tiles.contains(k)
+                        && !session.failed.contains_key(&page_key(k))
+                        && !session.arrived.iter().any(|(a, _)| a == k)
+                })
                 .collect()
         };
         let wanted = (missing(visible), missing(preload));
@@ -671,6 +762,15 @@ impl Reader {
             session.requested = wanted;
         }
         worker.set_current_page(view.current_page());
+    }
+
+    /// A page that cannot be drawn: an error takes its place, and its tiles
+    /// are not asked for again at this size.
+    pub fn tile_failed(&mut self, key: TileKey, error: ErrorCode) {
+        if let Some(session) = self.session.as_mut().filter(|s| s.epoch == key.epoch) {
+            session.failed.insert(page_key(&key), error);
+            self.refresh(Instant::now());
+        }
     }
 
     fn refresh(&mut self, now: Instant) {
@@ -690,7 +790,7 @@ impl Reader {
             .main
             .iter()
             .flat_map(|p| &p.tiles)
-            .all(|(k, _)| self.tiles.contains(k));
+            .all(|(k, _)| self.tiles.contains(k) || session.failed.contains_key(&page_key(k)));
         if all_ready && !display.old.is_empty() {
             view.drop_old_tiles();
         }
@@ -726,6 +826,22 @@ impl Reader {
             .iter()
             .map(|p| page_data(&p.placed.rect, scale))
             .collect();
+        let failed: Vec<FailedPageData> = display
+            .main
+            .iter()
+            .filter_map(|p| {
+                let key = (p.placed.page as u32, p.placed.px.0, p.placed.px.1);
+                let rect = page_data(&p.placed.rect, scale);
+                Some(FailedPageData {
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
+                    error: ui_error(*session.failed.get(&key)?),
+                })
+            })
+            .collect();
+        sync(&self.models.failed, failed);
         sync(&self.models.pages, pages);
         sync(&self.models.tiles, main_tiles);
         sync(&self.models.old_tiles, old_tiles);
@@ -740,6 +856,11 @@ impl Reader {
             set_turn(&ui, &display, scale);
         });
     }
+}
+
+/// A page drawn at a given size.
+fn page_key(key: &TileKey) -> (u32, u32, u32) {
+    (key.page, key.width, key.height)
 }
 
 /// Highlights of the pages on screen, in logical pixels of the reading area.

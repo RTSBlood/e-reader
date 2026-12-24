@@ -6,7 +6,8 @@ use crate::natural_sort;
 use crate::settings::{Direction, Fit, LibrarySort, ReadingMode};
 use crate::view::Anchor;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 pub const LIBRARY_VERSION: u32 = 1;
 
@@ -22,6 +23,7 @@ pub struct Bookmark {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Book {
     pub id: String,
+    #[serde(serialize_with = "crate::storage::path_text")]
     pub path: PathBuf,
     pub format: Format,
     #[serde(default)]
@@ -63,11 +65,25 @@ pub struct Probe {
     pub page_count: u32,
 }
 
+/// A book taken out of the library: the scans of the watched folders must
+/// not bring it back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Removed {
+    pub id: String,
+    #[serde(serialize_with = "crate::storage::path_text")]
+    pub path: PathBuf,
+}
+
+/// Most removed books remembered.
+const MAX_REMOVED: usize = 2000;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Library {
     pub version: u32,
     #[serde(default)]
     pub books: Vec<Book>,
+    #[serde(default)]
+    pub removed: Vec<Removed>,
 }
 
 impl Default for Library {
@@ -75,6 +91,7 @@ impl Default for Library {
         Library {
             version: LIBRARY_VERSION,
             books: Vec::new(),
+            removed: Vec::new(),
         }
     }
 }
@@ -92,6 +109,7 @@ impl Library {
     /// (a moved file keeps its position and bookmarks). Returns whether the
     /// library changed.
     pub fn add(&mut self, probe: Probe, now: u64) -> bool {
+        self.removed.retain(|r| r.id != probe.id);
         if let Some(book) = self.get_mut(&probe.id) {
             let changed =
                 book.path != probe.path || book.missing || book.page_count != probe.page_count;
@@ -126,10 +144,61 @@ impl Library {
         true
     }
 
-    pub fn remove(&mut self, id: &str) -> bool {
-        let before = self.books.len();
-        self.books.retain(|b| b.id != id);
-        before != self.books.len()
+    /// Takes a book out of the library, and remembers it as removed.
+    pub fn remove(&mut self, id: &str) -> Option<Book> {
+        let index = self.books.iter().position(|b| b.id == id)?;
+        let book = self.books.remove(index);
+        self.removed.push(Removed {
+            id: book.id.clone(),
+            path: book.path.clone(),
+        });
+        let extra = self.removed.len().saturating_sub(MAX_REMOVED);
+        self.removed.drain(..extra);
+        Some(book)
+    }
+
+    pub fn is_removed(&self, id: &str) -> bool {
+        self.removed.iter().any(|r| r.id == id)
+    }
+
+    /// Accepts again the books removed from `folder`: the user adds it.
+    pub fn forget_removed_in(&mut self, folder: &Path) {
+        self.removed.retain(|r| !r.path.starts_with(folder));
+    }
+
+    /// Applies to `self` what changed from `before` to `after`. Another
+    /// window may have written the file since `before`: its own changes to
+    /// other books stay.
+    pub fn apply_changes(&mut self, before: &Library, after: &Library) {
+        let old: HashMap<&str, &Book> = before.books.iter().map(|b| (b.id.as_str(), b)).collect();
+        let kept: HashSet<&str> = after.books.iter().map(|b| b.id.as_str()).collect();
+        self.books
+            .retain(|b| kept.contains(b.id.as_str()) || !old.contains_key(b.id.as_str()));
+        let mut index: HashMap<String, usize> = self
+            .books
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id.clone(), i))
+            .collect();
+        for book in &after.books {
+            if old.get(book.id.as_str()) == Some(&book) {
+                continue;
+            }
+            match index.get(&book.id) {
+                Some(&i) => self.books[i] = book.clone(),
+                None => {
+                    index.insert(book.id.clone(), self.books.len());
+                    self.books.push(book.clone());
+                }
+            }
+        }
+        self.removed
+            .retain(|r| after.removed.contains(r) || !before.removed.contains(r));
+        for removed in &after.removed {
+            if !before.removed.contains(removed) && !self.removed.contains(removed) {
+                self.removed.push(removed.clone());
+            }
+        }
     }
 
     pub fn mark_unread(&mut self, id: &str) {
@@ -332,8 +401,56 @@ mod tests {
         assert_eq!(library.last_opened().unwrap().id, "1");
         library.mark_unread("1");
         assert!(library.last_opened().is_none());
-        assert!(library.remove("2"));
-        assert!(!library.remove("2"));
+        assert_eq!(library.remove("2").unwrap().title, "book 9");
+        assert!(library.remove("2").is_none());
+    }
+
+    #[test]
+    fn removed_books_are_remembered_until_added_again() {
+        let mut library = Library::default();
+        library.add(probe("a", "/books/a.cbz", "A"), 1);
+        library.remove("a");
+        assert!(library.is_removed("a") && library.books.is_empty());
+        // Opened by the user.
+        library.add(probe("a", "/books/a.cbz", "A"), 2);
+        assert!(!library.is_removed("a"));
+        // Its folder added again.
+        library.remove("a");
+        library.forget_removed_in(Path::new("/other"));
+        assert!(library.is_removed("a"));
+        library.forget_removed_in(Path::new("/books"));
+        assert!(!library.is_removed("a"));
+    }
+
+    #[test]
+    fn two_windows_keep_the_changes_of_each_other() {
+        let mut start = Library::default();
+        for id in ["read-here", "read-there", "removed-here", "removed-there"] {
+            start.add(probe(id, id, id), 1);
+        }
+        let at = |page| Some(Anchor::Fixed { page, frac: 0.0 });
+        // The other window wrote the file.
+        let mut file = start.clone();
+        file.get_mut("read-there").unwrap().position = at(7);
+        file.remove("removed-there");
+        file.add(probe("new-there", "n", "n"), 2);
+        // This one started from the same state.
+        let mut here = start.clone();
+        here.get_mut("read-here").unwrap().position = at(3);
+        here.remove("removed-here");
+        here.add(probe("new-here", "h", "h"), 2);
+
+        file.apply_changes(&start, &here);
+        let mut ids: Vec<&str> = file.books.iter().map(|b| b.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["new-here", "new-there", "read-here", "read-there"]);
+        assert_eq!(file.get("read-here").unwrap().position, at(3));
+        assert_eq!(file.get("read-there").unwrap().position, at(7));
+        assert!(file.is_removed("removed-here") && file.is_removed("removed-there"));
+        // Alone, the file simply becomes the library.
+        let mut alone = start.clone();
+        alone.apply_changes(&start, &here);
+        assert_eq!(alone, here);
     }
 
     #[test]
@@ -363,7 +480,8 @@ mod tests {
         assert_eq!(book.format, Format::Pdf);
         assert_eq!(book.progress, 0.0);
         assert!(book.bookmarks.is_empty());
-        let back: Library = serde_json::from_slice(&crate::storage::to_json(&library)).unwrap();
+        let back: Library =
+            serde_json::from_slice(&crate::storage::to_json(&library).unwrap()).unwrap();
         assert_eq!(back, library);
     }
 }

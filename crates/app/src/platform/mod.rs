@@ -42,4 +42,9 @@ impl Dirs {
     pub fn covers(&self) -> PathBuf {
         self.cache.join("covers")
     }
+
+    /// Copies of the files received from other applications.
+    pub fn imports(&self) -> PathBuf {
+        self.cache.join("imports")
+    }
 }

@@ -10,7 +10,7 @@ use e_reader_core::view::{Anchor, ReaderView, ReflowMap};
 use std::time::Instant;
 
 impl Reader {
-    pub(super) fn is_reflowable(&self) -> bool {
+    pub fn is_reflowable(&self) -> bool {
         self.session
             .as_ref()
             .and_then(|s| s.info.as_ref())
@@ -99,6 +99,9 @@ impl Reader {
         });
         session.view = Some(view);
         session.reflow = Some(map);
+        // Pages of the previous layout.
+        session.failed.clear();
+        self.remember_place(anchor);
         self.tiles.clear();
         self.with_ui(|ui| {
             ui.set_status(ReaderStatus::Ready);
@@ -107,10 +110,25 @@ impl Reader {
         self.refresh(Instant::now());
     }
 
+    /// Notes that the view shows `anchor`, a chapter and character.
+    pub(super) fn remember_place(&mut self, anchor: Anchor) {
+        if let Some(session) = self.session.as_mut()
+            && let Some(view) = session.view.as_ref()
+            && matches!(anchor, Anchor::Reflow { .. })
+        {
+            session.placed = Some((view.anchor(), anchor));
+        }
+    }
+
     /// The position of a reflowable document, as chapter and character.
     pub(super) fn reflow_position(&self) -> Option<Anchor> {
         let session = self.session.as_ref()?;
         let (view, map) = (session.view.as_ref()?, session.reflow.as_ref()?);
+        if let Some((place, anchor)) = session.placed
+            && place == view.anchor()
+        {
+            return Some(anchor);
+        }
         match view.anchor() {
             Anchor::Fixed { page, frac } => Some(map.to_reflow(page as usize, frac)),
             reflow => Some(reflow),

@@ -89,6 +89,7 @@ impl Browser {
         let has_images = self.listing.has_images;
         let can_go_up = self.parent().is_some();
         self.with_ui(|ui| {
+            ui.set_listing(request as i32);
             ui.set_failed(failed);
             ui.set_has_images(has_images);
             ui.set_can_go_up(can_go_up);

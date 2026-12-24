@@ -10,6 +10,7 @@ use e_reader_core::view::turn::TurnDir;
 use e_reader_core::worker::{DocState, Job, Progress, WorkerEvent};
 use slint::ComponentHandle;
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -47,9 +48,9 @@ pub struct Options {
     pub seed_demo: bool,
     /// Adds a folder to the library, as the file browser would.
     pub add_folder: Option<PathBuf>,
-    /// A key pressed before the snapshot: a character or `escape`, with an
-    /// optional `ctrl+` prefix.
-    pub key: Option<String>,
+    /// Keys pressed before the snapshot, one after the other: characters,
+    /// `escape`, `return`, `left` or `right`, with an optional `ctrl+` prefix.
+    pub keys: VecDeque<String>,
 }
 
 impl Options {
@@ -113,12 +114,13 @@ impl Options {
                 "--scroll-test" => options.scroll_test = Some(value.parse()?),
                 "--add-folder" => options.add_folder = Some(PathBuf::from(value)),
                 "--search" => options.search = Some(value),
-                "--key" => options.key = Some(value.to_lowercase()),
+                "--key" => options.keys = value.split(' ').map(str::to_lowercase).collect(),
                 "--panel" => {
                     options.panel = Some(match value.as_str() {
                         "toc" => crate::Panel::Contents,
                         "search" => crate::Panel::Search,
                         "quick" => crate::Panel::Quick,
+                        "goto" => crate::Panel::GoTo,
                         _ => bail!("unknown panel `{value}`"),
                     })
                 }
@@ -214,7 +216,7 @@ pub fn install(app: &Rc<App>, options: &Options) -> Result<()> {
             overlay: options.overlay,
             panel: options.panel,
             search: options.search.clone(),
-            key: options.key.clone(),
+            keys: options.keys.clone(),
         };
         let timeout = if options.seed_demo {
             SEED_TIMEOUT
@@ -235,7 +237,7 @@ struct ReaderSetup {
     overlay: bool,
     panel: Option<crate::Panel>,
     search: Option<String>,
-    key: Option<String>,
+    keys: VecDeque<String>,
 }
 
 /// Applies `setup` once the reader shows the document; returns whether done.
@@ -410,7 +412,7 @@ fn scroll_test(app: &Rc<App>, duration: Duration) {
 
 fn snapshot_when_ready(app: &Rc<App>, path: PathBuf, setup: ReaderSetup, timeout: Duration) {
     let start = Instant::now();
-    let mut pending_key = setup.key.clone();
+    let mut pending_keys = setup.keys.clone();
     let mut pending_setup = Some(setup);
     let mut settled_polls = 0;
     let weak = Rc::downgrade(app);
@@ -432,7 +434,8 @@ fn snapshot_when_ready(app: &Rc<App>, path: PathBuf, setup: ReaderSetup, timeout
             }
             let elapsed = start.elapsed();
             if elapsed >= min_wait
-                && let Some(key) = pending_key.take()
+                && app.is_settled()
+                && let Some(key) = pending_keys.pop_front()
             {
                 press_key(&app, &key);
                 settled_polls = 0;
@@ -467,6 +470,9 @@ fn press_key(app: &App, spec: &str) {
     };
     let text: slint::SharedString = match key {
         "escape" => Key::Escape.into(),
+        "return" => Key::Return.into(),
+        "left" => Key::LeftArrow.into(),
+        "right" => Key::RightArrow.into(),
         other => other.into(),
     };
     if ctrl {

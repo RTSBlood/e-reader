@@ -27,6 +27,8 @@ export global BrowserUi {
     in property <bool> can-go-up;
     in property <bool> has-images;
     in property <bool> failed;
+    // Changes with every folder shown.
+    in property <int> listing;
 
     callback width-changed(width: length);
     callback open-place(index: int);
@@ -149,6 +151,9 @@ export component BrowserScreen inherits Rectangle {
         }
         if !BrowserUi.failed: ListView {
             vertical-stretch: 1;
+            // Another folder starts at its top.
+            property <int> listing: BrowserUi.listing;
+            changed listing => { self.content-y = 0; }
             for entry[index] in BrowserUi.entries: ListRow {
                 icon: entry.folder ? @image-url("icons/folder.svg") : @image-url("icons/file.svg");
                 title: entry.name;

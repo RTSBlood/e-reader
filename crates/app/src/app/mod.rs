@@ -20,15 +20,20 @@ use e_reader_core::view::tiles::TileKey;
 use e_reader_core::worker::{Worker, WorkerEvent};
 use slint::{ComponentHandle, Rgba8Pixel, SharedPixelBuffer};
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use store::Store;
+use store::{Files, Store};
 
 const NOTICE_DURATION: Duration = Duration::from_millis(2200);
 const SETTINGS_SAVE_DELAY: Duration = Duration::from_millis(500);
 const LIBRARY_SAVE_DELAY: Duration = Duration::from_secs(1);
+/// Longest wait for the disk when the application leaves the screen.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const BACKGROUND_SAVE_LIMIT: Duration = Duration::from_millis(500);
+/// How often the permission screen looks for the access to the files.
+const ACCESS_DELAY: Duration = Duration::from_secs(1);
 
 /// What the command line asks for.
 pub struct Launch {
@@ -43,13 +48,17 @@ impl Launch {
         #[cfg(feature = "devtools")]
         {
             let (dev, open) = crate::devtools::Options::parse(args)?;
+            let open = open.map(|path| std::path::absolute(&path).unwrap_or(path));
             Ok(Launch { open, dev })
         }
         #[cfg(not(feature = "devtools"))]
         {
             let mut args = args;
             Ok(Launch {
-                open: args.next().map(PathBuf::from),
+                // The library must find the book again from any folder.
+                open: args
+                    .next()
+                    .map(|path| std::path::absolute(&path).unwrap_or_else(|_| PathBuf::from(path))),
             })
         }
     }
@@ -83,6 +92,8 @@ pub struct App {
     reading: RefCell<Option<String>>,
     /// A file opened from outside the library, waiting for its identity.
     pending_open: RefCell<Option<PathBuf>>,
+    /// Position of such a file closed before its identity was known.
+    late_position: RefCell<Option<(PathBuf, reading::Position)>>,
     reader_animating: Cell<bool>,
     reader_timer: slint::Timer,
     notice_timer: slint::Timer,
@@ -99,15 +110,24 @@ pub struct App {
 pub fn run(launch: Launch) -> Result<()> {
     let dirs = platform::dirs();
     // The only reads on this thread: before the interface exists.
-    let mut settings: Settings = storage::load_or_default(&dirs.settings_file());
+    let loaded = storage::load_or_default::<Settings>(&dirs.settings_file());
+    let mut settings = loaded.value;
     settings.clamp();
-    let library: Library = storage::load_or_default(&dirs.library_file());
+    let library = storage::load_or_default::<Library>(&dirs.library_file());
+    let store = Store::spawn(
+        Files {
+            settings: loaded.writable.then(|| dirs.settings_file()),
+            library: library.writable.then(|| dirs.library_file()),
+        },
+        library.value.clone(),
+    )?;
+    let library = library.value;
     let window = AppWindow::new()?;
     window.window().set_size(slint::LogicalSize::new(
         settings.window_size.width as f32,
         settings.window_size.height as f32,
     ));
-    let app = App::new(&window, settings, library, dirs)?;
+    let app = App::new(&window, settings, library, store, dirs)?;
     #[cfg(feature = "devtools")]
     crate::devtools::install(&app, &launch.dev)?;
     app.start_background_checks();
@@ -164,6 +184,7 @@ pub fn on_background() {
         app.track_position();
         app.save_settings_now();
         app.save_library_now();
+        app.store.borrow().sync(BACKGROUND_SAVE_LIMIT);
     }
 }
 
@@ -186,6 +207,7 @@ impl App {
         window: &AppWindow,
         settings: Settings,
         library: Library,
+        store: Store,
         dirs: Dirs,
     ) -> Result<Rc<App>> {
         let ctx = OpenContext::new(platform::pdfium_candidates(), dirs.cache.clone());
@@ -205,7 +227,7 @@ impl App {
         )?;
         let app = Rc::new(App {
             window: window.as_weak(),
-            store: RefCell::new(Store::spawn()?),
+            store: RefCell::new(store),
             settings: RefCell::new(settings),
             library: RefCell::new(library),
             frame_hooks: RefCell::new(Vec::new()),
@@ -213,6 +235,7 @@ impl App {
             reader: RefCell::new(Reader::new(window)),
             reading: RefCell::new(None),
             pending_open: RefCell::new(None),
+            late_position: RefCell::new(None),
             reader_animating: Cell::new(false),
             reader_timer: slint::Timer::default(),
             notice_timer: slint::Timer::default(),
@@ -296,8 +319,9 @@ impl App {
     }
 
     fn save_settings_now(&self) {
-        let bytes = storage::to_json(&*self.settings.borrow());
-        self.store.borrow().write(self.dirs.settings_file(), bytes);
+        if let Some(json) = storage::to_json(&*self.settings.borrow()) {
+            self.store.borrow().write_settings(json);
+        }
     }
 
     fn schedule_library_save(self: &Rc<Self>) {
@@ -315,14 +339,18 @@ impl App {
 
     fn save_library_now(&self) {
         self.library_timer.stop();
-        let bytes = storage::to_json(&*self.library.borrow());
-        self.store.borrow().write(self.dirs.library_file(), bytes);
+        let library = self.library.borrow().clone();
+        self.store.borrow().write_library(library);
     }
 
     /// Saves everything at once and waits for the disk, before quitting.
     fn shutdown(&self) {
         self.track_position();
-        if let Some(window) = self.window() {
+        // The size of a maximized window is that of the screen.
+        if let Some(window) = self
+            .window()
+            .filter(|w| !w.window().is_fullscreen() && !w.window().is_maximized())
+        {
             let size = window
                 .window()
                 .size()
@@ -355,38 +383,54 @@ impl App {
     }
 
     pub fn navigate(&self, screen: Screen) {
+        // The library needs access to the files: ask for it first.
+        let screen = if screen == Screen::Library && !platform::has_storage_access() {
+            Screen::Permission
+        } else {
+            screen
+        };
         platform::set_keep_screen_on(
             screen == Screen::Reader && self.settings.borrow().keep_screen_on,
         );
         if let Some(window) = self.window() {
             window.global::<AppUi>().set_screen(screen);
         }
+        match screen {
+            Screen::Permission => self.wait_for_access(),
+            _ => self.access_timer.stop(),
+        }
+        if screen == Screen::Library {
+            self.refresh_library();
+        }
+    }
+
+    pub(super) fn screen(&self) -> Option<Screen> {
+        self.window().map(|w| w.global::<AppUi>().get_screen())
     }
 
     /// Shows the permission screen until access to the files is granted.
-    fn check_storage_access(self: &Rc<Self>) {
-        if platform::has_storage_access() {
-            return;
+    fn check_storage_access(&self) {
+        if !platform::has_storage_access() {
+            self.navigate(Screen::Permission);
         }
-        self.navigate(Screen::Permission);
-        let weak = Rc::downgrade(self);
-        self.access_timer.start(
-            slint::TimerMode::Repeated,
-            std::time::Duration::from_secs(1),
-            move || {
-                let Some(app) = weak.upgrade() else { return };
-                if platform::has_storage_access() {
-                    app.access_timer.stop();
+    }
+
+    /// Leaves the permission screen once the user granted the access.
+    fn wait_for_access(&self) {
+        self.access_timer
+            .start(slint::TimerMode::Repeated, ACCESS_DELAY, || {
+                if platform::has_storage_access()
+                    && let Some(app) = APP.with(|app| app.borrow().upgrade())
+                {
                     app.navigate(Screen::Library);
                     app.start_background_checks();
                 }
-            },
-        );
+            });
     }
 
     /// Opens the file another application handed over at launch, if any.
     fn receive_opened_file(&self) {
-        let imports = self.dirs.cache.join("imports");
+        let imports = self.dirs.imports();
         background(
             move || platform::opened_with(imports),
             |app, path| {
@@ -414,13 +458,23 @@ impl App {
                 });
                 match known {
                     Some(id) => {
-                        let _ = std::fs::remove_file(&path);
+                        app.remove_import(&path);
                         app.open_book_id(&id);
                     }
                     None => app.open_path(path),
                 }
             },
         );
+    }
+
+    /// Deletes a copy made by e-reader. A path may also be the user's own
+    /// file, handed over without a copy: that one is never touched.
+    pub(super) fn remove_import(&self, path: &Path) {
+        if path.starts_with(self.dirs.imports())
+            && let Err(err) = std::fs::remove_file(path)
+        {
+            log::warn!("cannot delete a received copy: {err}");
+        }
     }
 
     /// Back button or Escape: closes the open panel, then the reader
@@ -442,7 +496,7 @@ impl App {
                 }
                 self.close_book();
             }
-            Screen::Library => {
+            Screen::Library | Screen::Permission => {
                 if self.library_view.borrow_mut().close_menu() {
                     return;
                 }

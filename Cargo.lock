@@ -1312,6 +1312,7 @@ dependencies = [
  "image",
  "jni 0.22.5",
  "log",
+ "serde_json",
  "slint",
  "slint-build",
  "sys-locale",

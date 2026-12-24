@@ -52,6 +52,8 @@ export global LibraryUi {
     in property <length> content-height;
     in property <length> resume-height;
     in property <int> sort;
+    // Kept while another screen is shown.
+    in-out property <string> filter;
 
     // The Resume card.
     in property <bool> has-resume;
@@ -290,6 +292,7 @@ export component LibraryScreen inherits Rectangle {
                     horizontal-stretch: 1;
                     TextField {
                         placeholder: @tr("Filter by title or author");
+                        text <=> LibraryUi.filter;
                         edited(text) => { LibraryUi.filter-changed(text); }
                     }
                 }

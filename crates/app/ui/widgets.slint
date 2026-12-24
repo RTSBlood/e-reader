@@ -204,7 +204,9 @@ export component Segmented inherits Rectangle {
         padding: 2px;
         spacing: 2px;
         for option[index] in root.options: Rectangle {
-            min-width: option-text.preferred-width + 24px;
+            // Shortened rather than wider than the screen.
+            preferred-width: option-text.preferred-width + 24px;
+            min-width: min(self.preferred-width, 56px);
             border-radius: Theme.radius-s - 2px;
             background: index == root.current ? Theme.accent : item-touch.has-hover ? Theme.hover : transparent;
             accessible-role: radio-button;
@@ -213,6 +215,7 @@ export component Segmented inherits Rectangle {
             accessible-checked: index == root.current;
             accessible-action-default => { root.selected(index); }
             option-text := Text {
+                width: parent.width - 8px;
                 text: option;
                 font-size: Theme.text-s;
                 color: index == root.current ? Theme.on-accent : Theme.text;

@@ -6,11 +6,15 @@ use crate::reader::{BookState, PageTone, Reaction, nav_key};
 use crate::{AppWindow, Notice, Panel, ReaderUi, Screen, Theme, ThemeKind};
 use e_reader_core::document::ErrorCode;
 use e_reader_core::library;
+use e_reader_core::view::Anchor;
 use e_reader_core::worker::{Priority, WorkerEvent};
 use slint::ComponentHandle;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+/// Where a book is: position, progress from 0 to 1, number of pages.
+pub(super) type Position = (Anchor, f32, u32);
 
 /// Stable time before a resized reflowable book is laid out again.
 const LAYOUT_DELAY: Duration = Duration::from_millis(150);
@@ -118,12 +122,8 @@ impl App {
         let Some(book) = self.library.borrow().get(id).cloned() else {
             return;
         };
-        let state = BookState {
-            position: book.position,
-            mode: book.mode,
-            direction: book.direction,
-            fit: book.fit,
-        };
+        self.reset_panels();
+        let state = BookState::of(&book);
         *self.reading.borrow_mut() = Some(book.id.clone());
         *self.pending_open.borrow_mut() = None;
         self.reader
@@ -152,6 +152,7 @@ impl App {
             self.open_book_id(&id);
             return;
         }
+        self.reset_panels();
         self.probe(path.clone(), Priority::Background);
         *self.reading.borrow_mut() = None;
         *self.pending_open.borrow_mut() = Some(path.clone());
@@ -165,11 +166,25 @@ impl App {
     pub(super) fn close_book(self: &Rc<Self>) {
         self.track_position();
         self.save_library_now();
+        let unknown = self.pending_open.borrow_mut().take();
+        *self.late_position.borrow_mut() = unknown.zip(self.reader.borrow().position());
+        self.reset_panels();
         self.reader.borrow_mut().close(&self.worker);
         *self.reading.borrow_mut() = None;
-        *self.pending_open.borrow_mut() = None;
+        if let Some(window) = self.window() {
+            window.window().set_fullscreen(false);
+        }
         self.navigate(Screen::Library);
-        self.refresh_library();
+    }
+
+    /// Gives the open document the choices and the position of its book,
+    /// known only now.
+    pub(super) fn adopt_book(self: &Rc<Self>, state: BookState) {
+        let settings = self.settings();
+        let tone = self.tone();
+        self.reader.borrow_mut().adopt(state, &settings, tone);
+        self.reader.borrow_mut().request_tiles(&self.worker);
+        self.request_layout();
     }
 
     /// Copies the reading position of the open book into the library;
@@ -195,14 +210,15 @@ impl App {
     fn toggle_mode(self: &Rc<Self>) {
         let settings = self.settings();
         let tone = self.tone();
-        self.reader.borrow_mut().toggle_mode(&settings, tone);
+        let mode = self.reader.borrow_mut().toggle_mode(&settings, tone);
         self.request_layout();
         // The mode chosen here belongs to this book.
-        let mode = self.reader.borrow().mode();
-        if let Some(id) = self.reading.borrow().clone()
+        if mode.is_some()
+            && let Some(id) = self.reading.borrow().clone()
             && let Some(book) = self.library.borrow_mut().get_mut(&id)
         {
             book.mode = mode;
+            self.schedule_library_save();
         }
         self.after_reader_input(Reaction::default());
     }
@@ -257,6 +273,11 @@ impl App {
         }
         self.reader.borrow_mut().request_tiles(&self.worker);
         self.schedule_reader_poll();
+        self.position_changed();
+    }
+
+    /// Follows the reading position: saves it, and shows what depends on it.
+    fn position_changed(self: &Rc<Self>) {
         if self.track_position() {
             self.schedule_library_save();
             self.show_bookmarks();
@@ -297,8 +318,8 @@ impl App {
             let more = app.reader.borrow_mut().frame(now);
             app.reader.borrow_mut().request_tiles(&app.worker);
             app.reader_animating.set(more);
-            if !more && app.track_position() {
-                app.schedule_library_save();
+            if !more {
+                app.position_changed();
             }
             more
         });
@@ -315,7 +336,6 @@ impl App {
                     .borrow_mut()
                     .opened(epoch, info, sizes, &settings, tone);
                 self.reader.borrow_mut().request_tiles(&self.worker);
-                self.outline.borrow_mut().clear();
                 if let Some(window) = self.window() {
                     window.global::<ReaderUi>().set_can_search(can_search);
                 }
@@ -331,6 +351,7 @@ impl App {
                     .layout_ready(epoch, sizes, map, &settings, tone);
                 self.reader.borrow_mut().request_tiles(&self.worker);
                 self.show_bookmarks();
+                self.show_outline();
             }
             WorkerEvent::OpenFailed { epoch, error } => {
                 if matches!(
@@ -354,6 +375,8 @@ impl App {
             }
             WorkerEvent::TileFailed { key, error } => {
                 log::debug!("tile of page {} failed: {error:?}", key.page);
+                self.reader.borrow_mut().tile_failed(key, error);
+                self.reader.borrow_mut().request_tiles(&self.worker);
             }
             _ => {}
         }

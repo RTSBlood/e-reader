@@ -3,6 +3,7 @@
 
 use super::{App, background};
 use crate::platform;
+use crate::reader::BookState;
 use crate::{AppWindow, BrowserUi, LibraryUi, Screen};
 use e_reader_core::document::ErrorCode;
 use e_reader_core::library::{self, Probe};
@@ -114,9 +115,12 @@ impl App {
         let weak = Rc::downgrade(self);
         ui.on_menu_remove(move || {
             if let Some(app) = weak.upgrade() {
-                app.change_menu_book(|library, id| {
-                    library.remove(id);
-                });
+                let mut removed = None;
+                app.change_menu_book(|library, id| removed = library.remove(id));
+                if let Some(book) = removed {
+                    // Nothing else leads to a received copy any more.
+                    app.remove_import(&book.path);
+                }
             }
         });
         let weak = Rc::downgrade(self);
@@ -150,7 +154,11 @@ impl App {
     }
 
     /// Redraws the library and asks for the covers that became visible.
+    /// Does nothing while another screen is shown: coming back redraws it.
     pub(super) fn refresh_library(&self) {
+        if self.screen() != Some(Screen::Library) {
+            return;
+        }
         let sort = self.settings.borrow().library_sort;
         let wanted = self
             .library_view
@@ -198,15 +206,43 @@ impl App {
             }
         };
         let id = probe.id.clone();
-        let changed = self.library.borrow_mut().add(probe, library::now());
-        if self.pending_open.borrow().as_ref() == Some(&path) {
+        let opened = self.pending_open.borrow().as_ref() == Some(&path);
+        let closed = self
+            .late_position
+            .borrow_mut()
+            .take_if(|late| late.0 == path)
+            .map(|late| late.1);
+        if !opened && closed.is_none() && self.library.borrow().is_removed(&id) {
+            // Found again by a scan, but the user took it out of the library.
+            return;
+        }
+        let known = self.library.borrow().get(&id).map(BookState::of);
+        let mut changed = self.library.borrow_mut().add(probe, library::now());
+        if opened {
             // The file opened from outside the library now has its identity.
             *self.pending_open.borrow_mut() = None;
             *self.reading.borrow_mut() = Some(id.clone());
-            if let Some(book) = self.library.borrow_mut().get_mut(&id) {
-                book.last_opened_at = Some(library::now());
+            if let Some(state) = known {
+                // Moved or copied since it was read: it goes on where it was.
+                self.adopt_book(state);
+            } else if let Some(state) = self.reader.borrow().book()
+                && let Some(book) = self.library.borrow_mut().get_mut(&id)
+            {
+                (book.mode, book.direction, book.fit) = (state.mode, state.direction, state.fit);
             }
             self.track_position();
+            self.show_bookmarks();
+        }
+        if (opened || closed.is_some())
+            && let Some(book) = self.library.borrow_mut().get_mut(&id)
+        {
+            book.last_opened_at = Some(library::now());
+            if let Some((anchor, progress, pages)) = closed
+                && book.position.is_none()
+            {
+                (book.position, book.progress, book.page_count) = (Some(anchor), progress, pages);
+            }
+            changed = true;
         }
         self.library_view.borrow_mut().forget_cover(&id);
         if changed {
@@ -259,13 +295,13 @@ impl App {
         background(
             move || scan_folders(folders),
             |app, found| {
-                let known: std::collections::HashSet<PathBuf> = app
-                    .library
-                    .borrow()
+                let library = app.library.borrow();
+                let known: std::collections::HashSet<&PathBuf> = library
                     .books
                     .iter()
                     .filter(|b| !b.missing)
-                    .map(|b| b.path.clone())
+                    .map(|b| &b.path)
+                    .chain(library.removed.iter().map(|r| &r.path))
                     .collect();
                 for path in found.into_iter().filter(|p| !known.contains(p)) {
                     app.probe(path, Priority::Scan);
@@ -373,6 +409,7 @@ impl App {
                 s.library_folders.push(dir.clone());
             }
         });
+        self.library.borrow_mut().forget_removed_in(&dir);
         self.scan_and_add(vec![dir]);
     }
 

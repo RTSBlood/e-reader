@@ -23,13 +23,19 @@ pub struct SearchState {
     pub id: u64,
     pub query: String,
     pub hits: Vec<SearchHit>,
+    /// The results on screen. Rows are only added: replacing them would lose
+    /// a tap on one of them while the search goes on.
+    rows: Rc<VecModel<SearchRow>>,
 }
 
-fn page_of(anchor: &Anchor) -> i32 {
-    match anchor {
-        Anchor::Fixed { page, .. } => *page as i32 + 1,
-        Anchor::Reflow { section, .. } => *section as i32 + 1,
-    }
+/// Order of two positions in the book.
+fn by_position(a: &Anchor, b: &Anchor) -> std::cmp::Ordering {
+    let place = |anchor: &Anchor| match *anchor {
+        Anchor::Fixed { page, frac } => (page, f64::from(frac)),
+        Anchor::Reflow { section, offset } => (section, f64::from(offset)),
+    };
+    let ((a, within_a), (b, within_b)) = (place(a), place(b));
+    a.cmp(&b).then(within_a.total_cmp(&within_b))
 }
 
 impl App {
@@ -238,6 +244,9 @@ impl App {
         ui.on_set_dimmer(move |value| {
             if let Some(app) = weak.upgrade() {
                 app.update_settings(|s| s.dimmer = value);
+                if let Some(window) = app.window() {
+                    window.global::<PanelsUi>().set_dimmer(value);
+                }
             }
         });
         let weak = Rc::downgrade(self);
@@ -297,20 +306,53 @@ impl App {
         ui.set_panel(panel);
     }
 
-    /// Closes the open panel; closing the search also clears its highlights.
+    /// Closes the open panel; closing the search also clears its highlights,
+    /// and without its password the document cannot be read.
     pub(super) fn close_panel(self: &Rc<Self>) {
-        if self.panel() == Panel::Search {
-            *self.search.borrow_mut() = SearchState {
-                id: self.search.borrow().id,
-                ..Default::default()
-            };
-            self.worker.cancel_interactive();
-            self.reader.borrow_mut().clear_highlights();
-            if let Some(window) = self.window() {
-                window.global::<PanelsUi>().set_searched(false);
-            }
-        }
+        let panel = self.panel();
         self.set_panel(Panel::None);
+        match panel {
+            Panel::Search => self.start_search(String::new()),
+            Panel::Password => self.close_book(),
+            _ => {}
+        }
+    }
+
+    /// Forgets what the panels show about the document: it is replaced or closed.
+    pub(super) fn reset_panels(&self) {
+        self.set_panel(Panel::None);
+        self.start_search(String::new());
+        self.outline.borrow_mut().clear();
+        self.show_outline();
+        if let Some(window) = self.window() {
+            window.global::<ReaderUi>().set_bookmarked(false);
+            window
+                .global::<PanelsUi>()
+                .set_bookmarks(ModelRc::new(VecModel::<BookmarkRow>::default()));
+        }
+    }
+
+    /// Replaces the current search, its results and its highlights. An empty
+    /// query only ends it. Results still on their way have an older number.
+    fn start_search(&self, query: String) {
+        self.worker.cancel_interactive();
+        self.reader.borrow_mut().clear_highlights();
+        let id = self.search.borrow().id + 1;
+        let state = SearchState {
+            id,
+            query,
+            ..Default::default()
+        };
+        if let Some(window) = self.window() {
+            let searched = !state.query.trim().is_empty();
+            let ui = window.global::<PanelsUi>();
+            ui.set_search_text(state.query.as_str().into());
+            ui.set_results(state.rows.clone().into());
+            ui.set_result_count(0);
+            ui.set_searching(searched);
+            ui.set_searched(searched);
+        }
+        *self.search.borrow_mut() = state;
     }
 
     fn close_panel_keeping_highlights(&self) {
@@ -327,15 +369,24 @@ impl App {
         if self.reader.borrow().epoch() != Some(epoch) {
             return;
         }
-        let rows: Vec<OutlineRow> = items
+        *self.outline.borrow_mut() = items;
+        self.show_outline();
+    }
+
+    /// Shows the contents, with the page numbers of the current layout.
+    pub(super) fn show_outline(&self) {
+        let reader = self.reader.borrow();
+        let rows: Vec<OutlineRow> = self
+            .outline
+            .borrow()
             .iter()
             .map(|item| OutlineRow {
                 title: item.title.clone().into(),
                 level: item.level as i32,
-                page: page_of(&item.target),
+                page: reader.page_number(item.target),
             })
             .collect();
-        *self.outline.borrow_mut() = items;
+        drop(reader);
         if let Some(window) = self.window() {
             window
                 .global::<PanelsUi>()
@@ -346,11 +397,6 @@ impl App {
     /// Starts a search, for the command-line checks.
     #[cfg(feature = "devtools")]
     pub fn run_search(self: &Rc<Self>, query: String) {
-        if let Some(window) = self.window() {
-            window
-                .global::<PanelsUi>()
-                .set_search_text(query.as_str().into());
-        }
         self.search(query);
     }
 
@@ -358,22 +404,9 @@ impl App {
         let Some(epoch) = self.reader.borrow().epoch() else {
             return;
         };
-        self.worker.cancel_interactive();
-        self.reader.borrow_mut().clear_highlights();
-        let id = self.search.borrow().id + 1;
-        *self.search.borrow_mut() = SearchState {
-            id,
-            query: query.clone(),
-            hits: Vec::new(),
-        };
-        if let Some(window) = self.window() {
-            let ui = window.global::<PanelsUi>();
-            ui.set_results(ModelRc::new(VecModel::<SearchRow>::default()));
-            ui.set_result_count(0);
-            ui.set_searching(!query.trim().is_empty());
-            ui.set_searched(!query.trim().is_empty());
-        }
+        self.start_search(query.clone());
         if !query.trim().is_empty() {
+            let id = self.search.borrow().id;
             self.worker.submit(
                 Priority::Interactive,
                 Box::new(Search {
@@ -397,25 +430,23 @@ impl App {
         if self.reader.borrow().epoch() != Some(epoch) || self.search.borrow().id != id {
             return;
         }
-        self.search.borrow_mut().hits.extend(hits);
-        let state = self.search.borrow();
-        let rows: Vec<SearchRow> = state
-            .hits
-            .iter()
-            .map(|h| SearchRow {
-                page: h.page as i32 + 1,
-                before: h.before.trim_start().into(),
-                matched: h.matched.clone().into(),
-                after: h.after.trim_end().into(),
-            })
-            .collect();
+        let mut state = self.search.borrow_mut();
+        for hit in &hits {
+            state.rows.push(SearchRow {
+                page: hit.page as i32 + 1,
+                before: hit.before.trim_start().into(),
+                matched: hit.matched.clone().into(),
+                after: hit.after.trim_end().into(),
+            });
+        }
+        state.hits.extend(hits);
+        let count = state.hits.len() as i32;
+        drop(state);
         if let Some(window) = self.window() {
             let ui = window.global::<PanelsUi>();
-            ui.set_result_count(rows.len() as i32);
-            ui.set_results(ModelRc::new(VecModel::from(rows)));
+            ui.set_result_count(count);
             ui.set_searching(!done);
         }
-        drop(state);
         self.request_highlights();
     }
 
@@ -468,7 +499,8 @@ impl App {
         };
         if let Some(book) = self.library.borrow_mut().get_mut(&id) {
             change(&mut book.bookmarks);
-            book.bookmarks.sort_by_key(|b| page_of(&b.anchor));
+            book.bookmarks
+                .sort_by(|a, b| by_position(&a.anchor, &b.anchor));
         }
         self.schedule_library_save();
         self.show_bookmarks();
@@ -528,6 +560,7 @@ impl App {
         let (direction, fit) = self.reader.borrow().book_layout();
         let paged =
             self.reader.borrow().mode() == Some(e_reader_core::settings::ReadingMode::Paged);
+        let reflowable = self.reader.borrow().is_reflowable();
         let Some(window) = self.window() else { return };
         let ui = window.global::<PanelsUi>();
         ui.set_theme(window.global::<SettingsUi>().get_theme());
@@ -538,6 +571,7 @@ impl App {
         ));
         ui.set_fit(i32::from(fit.unwrap_or(settings.paged_fit) == Fit::Width));
         ui.set_paged(paged);
+        ui.set_reflowable(reflowable);
     }
 
     /// Direction or fit chosen for this book only.

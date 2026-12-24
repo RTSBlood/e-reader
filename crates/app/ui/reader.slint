@@ -27,11 +27,21 @@ export struct HighlightData {
     current: bool,
 }
 
+// A page that cannot be drawn, and why.
+export struct FailedPageData {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    error: DocError,
+}
+
 export enum TurnKind { none, curl, slide }
 
 export enum ReaderStatus { loading, ready, failed }
 
-export enum PointerPhase { down, move, up, cancel }
+// second-finger: another finger landed, the first one is not a tap.
+export enum PointerPhase { down, move, up, cancel, second-finger }
 
 export global ReaderUi {
     in property <ReaderStatus> status;
@@ -51,6 +61,7 @@ export global ReaderUi {
     in property <bool> can-search;
     in property <bool> bookmarked;
     in property <[HighlightData]> highlights;
+    in property <[FailedPageData]> failed-pages;
 
     // Main layer: pages, stretched tiles of the previous zoom, tiles.
     in property <[PageRectData]> pages;
@@ -186,6 +197,14 @@ export component ReaderScreen inherits Rectangle {
         keys.focus();
     }
 
+    // A closed dialog takes the focus away with its text field.
+    property <Panel> panel: PanelsUi.panel;
+    changed panel => {
+        if (self.panel == Panel.none) {
+            keys.focus();
+        }
+    }
+
     area := Rectangle {
         x: 0;
         y: 0;
@@ -194,6 +213,9 @@ export component ReaderScreen inherits Rectangle {
         clip: true;
         changed width => { ReaderUi.resized(self.width, self.height); }
         changed height => { ReaderUi.resized(self.width, self.height); }
+        // The window moved to a screen with another pixel density.
+        property <float> density: 1px / 1phx;
+        changed density => { ReaderUi.resized(self.width, self.height); }
         init => { ReaderUi.resized(self.width, self.height); }
 
         PageLayer {
@@ -211,6 +233,27 @@ export component ReaderScreen inherits Rectangle {
             tiles: ReaderUi.tiles;
         }
         if ReaderUi.turn == TurnKind.curl: Curl { }
+
+        for page in ReaderUi.failed-pages: Rectangle {
+            x: page.x;
+            y: page.y;
+            width: page.width;
+            height: page.height;
+            clip: true;
+            Text {
+                // In the part of the page on screen, which can be very long.
+                y: max(0px, -page.y) + (min(page.height, area.height - max(0px, page.y)) - max(0px, -page.y) - self.height) / 2;
+                x: Theme.space-xl;
+                width: parent.width - 2 * Theme.space-xl;
+                height: self.preferred-height;
+                text: page.error == DocError.too-large ? @tr("This page is too large to be displayed.")
+                    : @tr("This page cannot be displayed.");
+                font-size: Theme.text-m;
+                color: #6B6B6B;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
 
         for mark in ReaderUi.highlights: Rectangle {
             x: mark.x;
@@ -233,6 +276,7 @@ export component ReaderScreen inherits Rectangle {
             cancelled => { ReaderUi.pinch(PointerPhase.cancel, self.scale, self.center.x, self.center.y); }
 
             touch := TouchArea {
+                property <int> finger;
                 pointer-event(event) => {
                     if (event.button == PointerEventButton.right) {
                         if (event.kind == PointerEventKind.down) {
@@ -240,9 +284,13 @@ export component ReaderScreen inherits Rectangle {
                         }
                     } else if (event.kind == PointerEventKind.down) {
                         keys.focus();
+                        self.finger = event.touch-finger-id;
                         ReaderUi.pointer(PointerPhase.down, self.mouse-x, self.mouse-y);
                     } else if (event.kind == PointerEventKind.up) {
-                        ReaderUi.pointer(PointerPhase.up, self.mouse-x, self.mouse-y);
+                        // When a second finger lands, Slint ends the press of
+                        // the first one with an event that names the second.
+                        ReaderUi.pointer(event.touch-finger-id == self.finger ? PointerPhase.up : PointerPhase.second-finger,
+                            self.mouse-x, self.mouse-y);
                     } else if (event.kind == PointerEventKind.cancel) {
                         ReaderUi.pointer(PointerPhase.cancel, self.mouse-x, self.mouse-y);
                     }

@@ -332,10 +332,10 @@ msgid "Font"
 msgstr "Police"
 
 msgid "Serif"
-msgstr "Avec empattements"
+msgstr "Serif"
 
 msgid "Sans serif"
-msgstr "Sans empattements"
+msgstr "Sans serif"
 
 msgid "Text size"
 msgstr "Taille du texte"
@@ -389,3 +389,9 @@ msgstr "Autoriser l’accès"
 
 msgid "Laying out the pages… {}%"
 msgstr "Mise en page… {} %"
+
+msgid "This page cannot be displayed."
+msgstr "Cette page ne peut pas être affichée."
+
+msgid "This page is too large to be displayed."
+msgstr "Cette page est trop grande pour être affichée."

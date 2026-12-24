@@ -130,6 +130,10 @@ impl LibraryView {
         ui.set_card_height(grid.card_height);
         ui.set_content_height(grid.content_height(books.len()));
         let visible = grid.visible(offset, height, MARGIN_ROWS, books.len());
+        // Every card in range keeps its cover, and the Resume card: a smaller
+        // cache would load the same ones again without end.
+        self.covers
+            .set_budget(budgets::COVERS.max(visible.len() + 1));
         let mut rows = Vec::with_capacity(visible.len());
         for index in visible {
             let book = books[index];
@@ -164,7 +168,12 @@ impl LibraryView {
 
     pub fn show_info(&self, book: &Book) {
         self.with_ui(|ui| {
-            ui.set_info(info_of(book));
+            // The size came while the menu was open.
+            let size = ui.get_info().size;
+            ui.set_info(BookInfo {
+                size,
+                ..info_of(book)
+            });
             ui.set_menu_open(false);
             ui.set_info_open(true);
         });
