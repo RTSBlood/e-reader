@@ -122,16 +122,56 @@ impl Motion {
         }
     }
 
-    /// Moves the smoothing target by `delta`, starting from `position` if still.
-    pub fn nudge(&mut self, now: Instant, position: (f64, f64), delta: (f64, f64)) {
-        let base = match *self {
+    /// Where the motion is heading to: the smoothing target, or `position`.
+    pub fn target(&self, position: (f64, f64)) -> (f64, f64) {
+        match *self {
             Motion::Smooth { target, .. } => target,
             _ => position,
+        }
+    }
+
+    /// Smooths the position toward `target`. The time already elapsed since
+    /// the last frame of a running smoothing still counts.
+    pub fn glide_to(&mut self, now: Instant, target: (f64, f64)) {
+        let last = match *self {
+            Motion::Smooth { last, .. } => last,
+            _ => now,
         };
-        *self = Motion::Smooth {
-            target: (base.0 + delta.0, base.1 + delta.1),
-            last: now,
+        *self = Motion::Smooth { target, last };
+    }
+
+    /// Moves the smoothing target by `delta`, starting from `position` if still.
+    pub fn nudge(&mut self, now: Instant, position: (f64, f64), delta: (f64, f64)) {
+        let base = self.target(position);
+        self.glide_to(now, (base.0 + delta.0, base.1 + delta.1));
+    }
+
+    /// Stops the axes that met an edge at `position`; the other one goes on.
+    pub fn stop_axes(&mut self, position: (f64, f64), stopped: (bool, bool)) {
+        if let Motion::Inertia {
+            origin, velocity, ..
+        } = self
+        {
+            if stopped.0 {
+                (origin.0, velocity.0) = (position.0, 0.0);
+            }
+            if stopped.1 {
+                (origin.1, velocity.1) = (position.1, 0.0);
+            }
+            if *velocity == (0.0, 0.0) {
+                *self = Motion::Still;
+            }
+        }
+    }
+
+    /// The content moved by `delta` under the motion (pages above were measured).
+    pub fn shift(&mut self, delta: (f64, f64)) {
+        let point = match self {
+            Motion::Still => return,
+            Motion::Inertia { origin, .. } => origin,
+            Motion::Smooth { target, .. } => target,
         };
+        *point = (point.0 + delta.0, point.1 + delta.1);
     }
 
     /// Keeps the target within bounds so that smoothing stops at the edges.

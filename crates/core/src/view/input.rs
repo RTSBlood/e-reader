@@ -69,6 +69,9 @@ pub struct Recognizer {
     pub scale: f64,
     /// Whether a center double tap means something (zoom is available).
     pub double_tap: bool,
+    /// The next press is what remains of a gesture with several fingers: it
+    /// can drag, but lifting that finger is not a tap.
+    remaining_finger: bool,
 }
 
 impl Recognizer {
@@ -107,6 +110,10 @@ impl Recognizer {
                 return out;
             }
             press.dragging = true;
+            // A first tap was waiting for a second one: this is a drag instead.
+            if self.pending.take().is_some() {
+                out.push(Gesture::CenterTap);
+            }
             out.push(Gesture::DragStart {
                 x: press.start.0,
                 y: press.start.1,
@@ -137,18 +144,26 @@ impl Recognizer {
         let Some(press) = self.press.take() else {
             return out;
         };
+        let remaining_finger = std::mem::take(&mut self.remaining_finger);
         if press.dragging {
             let (vx, vy) = self.velocity.velocity(now);
             out.push(Gesture::DragEnd { vx, vy });
             return out;
         }
-        if now.duration_since(press.at) >= TAP_TIME {
+        if remaining_finger || now.duration_since(press.at) >= TAP_TIME {
+            if self.pending.take().is_some() {
+                out.push(Gesture::CenterTap);
+            }
             return out;
         }
         let (x, y) = press.start;
         match zone_of(x, y) {
             Zone::Center if self.double_tap => match self.pending.take() {
-                Some((_, px, py)) if (x - px).hypot(y - py) < DOUBLE_TAP_SLOP * self.scale => {
+                // The second finger has to land in time, not to be lifted in time.
+                Some((deadline, px, py))
+                    if press.at < deadline
+                        && (x - px).hypot(y - py) < DOUBLE_TAP_SLOP * self.scale =>
+                {
                     out.push(Gesture::DoubleTap { x, y });
                 }
                 Some(_) => {
@@ -168,18 +183,29 @@ impl Recognizer {
         out
     }
 
+    /// A second finger landed: nothing of what follows is a tap, until every
+    /// finger is lifted.
+    pub fn several_fingers(&mut self) -> Vec<Gesture> {
+        let gestures = self.cancel();
+        self.pending = None;
+        self.remaining_finger = true;
+        gestures
+    }
+
     /// Forgets the current press; a drag in progress is cancelled.
     pub fn cancel(&mut self) -> Vec<Gesture> {
+        self.remaining_finger = false;
         match self.press.take() {
             Some(press) if press.dragging => vec![Gesture::DragCancel],
             _ => Vec::new(),
         }
     }
 
-    /// Resolves a waiting center tap once its delay has passed.
+    /// Resolves a waiting center tap once its delay has passed, unless a
+    /// second press is in progress: its release decides.
     pub fn poll(&mut self, now: Instant) -> Vec<Gesture> {
         match self.pending {
-            Some((deadline, ..)) if now >= deadline => {
+            Some((deadline, ..)) if now >= deadline && self.press.is_none() => {
                 self.pending = None;
                 vec![Gesture::CenterTap]
             }
@@ -189,7 +215,9 @@ impl Recognizer {
 
     /// When [`Recognizer::poll`] has something to resolve.
     pub fn deadline(&self) -> Option<Instant> {
-        self.pending.map(|(deadline, ..)| deadline)
+        self.pending
+            .filter(|_| self.press.is_none())
+            .map(|(deadline, ..)| deadline)
     }
 }
 

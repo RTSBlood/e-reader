@@ -110,6 +110,12 @@ impl ReaderView {
         self.apply(now, gestures);
     }
 
+    /// A second finger landed: the first one was not a tap.
+    pub fn second_finger(&mut self, now: Instant) {
+        let gestures = self.input.several_fingers();
+        self.apply(now, gestures);
+    }
+
     /// Resolves what waits on time: a center tap, a wheel zoom, old tiles.
     pub fn poll(&mut self, now: Instant) -> Vec<Signal> {
         let gestures = self.input.poll(now);
@@ -171,6 +177,10 @@ impl ReaderView {
             if !turning {
                 self.drag = DragKind::Move;
             } else {
+                // The page being turned is the current one from now on.
+                if let Some(done) = self.turn.finish_now() {
+                    self.complete(done);
+                }
                 let forward = (dx < 0.0) != self.rtl();
                 let dir = if forward {
                     TurnDir::Forward
@@ -180,9 +190,6 @@ impl ReaderView {
                 if let Some(signal) = self.edge(dir) {
                     self.drag = DragKind::Ignored;
                     return Some(signal);
-                }
-                if let Some(done) = self.turn.finish_now() {
-                    self.complete(done);
                 }
                 self.drag = DragKind::Turn { dir, distance: 0.0 };
             }
@@ -209,12 +216,17 @@ impl ReaderView {
     fn drag_end(&mut self, now: Instant, vx: f64, vy: f64) {
         match self.drag {
             DragKind::Move => {
-                let position = if self.is_scroll() {
-                    self.offset
+                let (position, max) = if self.is_scroll() {
+                    (self.offset, self.scroll_max())
                 } else {
-                    self.pan
+                    (self.pan, self.pan_max())
                 };
-                self.motion = Motion::fling(now, position, (-vx, -vy), self.scale);
+                // A finger never moves straight: only the axes with room count.
+                let velocity = (
+                    if max.0 > 0.0 { -vx } else { 0.0 },
+                    if max.1 > 0.0 { -vy } else { 0.0 },
+                );
+                self.motion = Motion::fling(now, position, velocity, self.scale);
             }
             DragKind::Turn { dir, .. } => {
                 let toward = if (dir == TurnDir::Forward) != self.rtl() {
@@ -236,6 +248,7 @@ impl ReaderView {
         if dy != 0.0 {
             self.heading = dy.signum();
         }
+        self.wanted = None;
         if self.is_scroll() {
             self.offset = (self.offset.0 + dx, self.offset.1 + dy);
         } else {
@@ -268,17 +281,24 @@ impl ReaderView {
 
     /// Turns a whole page (paged mode) or scrolls to the next one.
     fn turn_page(&mut self, now: Instant, dir: TurnDir) -> Option<Signal> {
+        if self.sizes.is_empty() {
+            return None;
+        }
         if self.is_scroll() {
-            let current = self.stack.page_at(self.offset.1 + 1.0);
+            // From where the previous turn is going, if it is not there yet.
+            let from = self.motion.target(self.offset);
+            let current = self.stack.page_at(from.1 + 1.0);
             let target = match dir {
                 TurnDir::Forward if current + 1 < self.stack.len() => current + 1,
                 TurnDir::Forward => return Some(Signal::EndReached),
-                TurnDir::Backward if self.offset.1 > self.stack.tops[current] + 1.0 => current,
+                TurnDir::Backward if from.1 > self.stack.tops[current] + 1.0 => current,
                 TurnDir::Backward if current > 0 => current - 1,
                 TurnDir::Backward => return Some(Signal::StartReached),
             };
-            let dy = self.stack.tops[target] - self.offset.1;
-            self.scroll_by(now, dy);
+            let top = self.stack.tops[target];
+            self.heading = (top - self.offset.1).signum();
+            self.motion.glide_to(now, (from.0, top));
+            self.motion.clamp_target(self.scroll_max());
             return None;
         }
         if let Some(done) = self.turn.finish_now() {
@@ -295,6 +315,8 @@ impl ReaderView {
     }
 
     fn reset_zoom(&mut self) {
+        // A motion of the page left would go on over the new one.
+        self.motion = Motion::Still;
         self.live = None;
         self.zoom_animation = None;
         self.wheel_commit = None;
@@ -312,6 +334,7 @@ impl ReaderView {
             return;
         }
         let last = self.page_count().saturating_sub(1);
+        self.wanted = None;
         self.page = match done.dir {
             TurnDir::Forward => (self.page + 1).min(last),
             TurnDir::Backward => self.page.saturating_sub(1),
@@ -383,8 +406,12 @@ impl ReaderView {
         if !self.cfg.zoom_enabled {
             return;
         }
-        self.pointer_cancel(now);
+        self.second_finger(now);
         self.turn.cancel();
+        // The end of a page turn would undo the zoom.
+        if let Some(done) = self.turn.finish_now() {
+            self.complete(done);
+        }
         self.motion = Motion::Still;
         self.live = Some(LiveZoom {
             factor: 1.0,
@@ -453,10 +480,15 @@ impl ReaderView {
             } else {
                 self.pan = self.motion.step(now, self.pan, self.scale);
             }
-            // The edges stop the motion dead.
-            if self.clamp_position() && matches!(self.motion, Motion::Inertia { .. }) {
-                self.motion = Motion::Still;
-            }
+            self.wanted = None;
+            // An edge stops the motion along its axis.
+            let stopped = self.clamp_position();
+            let position = if self.is_scroll() {
+                self.offset
+            } else {
+                self.pan
+            };
+            self.motion.stop_axes(position, stopped);
         }
         if let Some(done) = self.turn.step(now) {
             self.complete(done);

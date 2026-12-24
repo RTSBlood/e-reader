@@ -5,6 +5,7 @@ use super::layout::place;
 use super::reader::{Placed, ReaderView};
 use super::tiles::{self, TileKey};
 use super::turn::{CurlGeometry, TurnDir, curl};
+use crate::cache::budgets;
 use crate::filters::PageFilter;
 use crate::geometry::RectF;
 use crate::settings::PageTransition;
@@ -150,7 +151,9 @@ impl ReaderView {
         self.old_deadline = None;
     }
 
-    /// Tiles to render: visible ones center first, then the preload.
+    /// Tiles to render: visible ones center first, then the preload, nearest
+    /// first and within the memory of the tile cache. Asking for more than it
+    /// holds would render the same tiles over and over.
     pub fn wanted_tiles(&self, now: Instant) -> (Vec<TileKey>, Vec<TileKey>) {
         let display = self.display(now);
         let mut visible: Vec<TileKey> = display
@@ -174,6 +177,7 @@ impl ReaderView {
             };
             let (x, _) = place(self.stack.width, self.viewport.0, self.offset.0);
             let band = RectF::new(0.0, -behind, self.vw(), self.vh() + behind + ahead);
+            let mut near = Vec::new();
             for page in self.stack.visible(top - behind, top + self.vh() + ahead) {
                 let placed = Placed {
                     page,
@@ -185,13 +189,24 @@ impl ReaderView {
                     ),
                     px: (self.stack.width, self.stack.heights[page]),
                 };
-                preload.extend(
+                near.extend(
                     tile_rects(&placed, self.epoch, self.cfg.filter)
                         .into_iter()
-                        .filter(|(_, r)| r.intersects(&band))
-                        .map(|t| t.0),
+                        .filter(|(_, r)| r.intersects(&band)),
                 );
             }
+            // How long before a tile shows: behind the reader counts double.
+            let distance = |r: &RectF| {
+                let (above, below) = (-r.bottom(), r.y - self.vh());
+                let (up, down) = if self.heading >= 0.0 {
+                    (2.0, 1.0)
+                } else {
+                    (1.0, 2.0)
+                };
+                (above * up).max(below * down).max(0.0)
+            };
+            near.sort_by(|a, b| distance(&a.1).total_cmp(&distance(&b.1)));
+            preload.extend(near.into_iter().map(|t| t.0));
         } else if !self.sizes.is_empty() {
             let pages = [self.page + 1, self.page.wrapping_sub(1)];
             for page in pages.into_iter().filter(|&p| p < self.sizes.len()) {
@@ -205,9 +220,19 @@ impl ReaderView {
         }
         preload.retain(|k| !visible.contains(k));
         dedup(&mut preload);
+        let mut left = PRELOAD_LIMIT.saturating_sub(visible.iter().map(TileKey::bytes).sum());
+        preload.retain(|k| {
+            let fits = k.bytes() <= left;
+            left = if fits { left - k.bytes() } else { 0 };
+            fits
+        });
         (visible, preload)
     }
 }
+
+/// Memory of the visible and preloaded tiles: the rest of the budget keeps
+/// the tiles left behind.
+const PRELOAD_LIMIT: usize = budgets::TILES / 5 * 4;
 
 fn dedup(keys: &mut Vec<TileKey>) {
     let mut seen = std::collections::HashSet::new();

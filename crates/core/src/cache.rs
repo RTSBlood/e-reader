@@ -45,6 +45,12 @@ impl<K: Hash + Eq + Clone, V> LruCache<K, V> {
         }
     }
 
+    /// Changes the budget, and evicts at once what does not fit any more.
+    pub fn set_budget(&mut self, budget: usize) {
+        self.budget = budget;
+        self.evict();
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

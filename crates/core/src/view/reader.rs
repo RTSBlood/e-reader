@@ -88,6 +88,10 @@ pub struct ReaderView {
     pub(crate) input: Recognizer,
     /// Direction of the latest scrolling, to preload ahead.
     pub(crate) heading: f64,
+    /// Position asked for, until the reader moves. The view may not be able
+    /// to show it yet (pages still estimated) or exactly (a page that fits
+    /// the screen has no middle): it is kept so that nothing is lost.
+    pub(crate) wanted: Option<Anchor>,
 }
 
 impl ReaderView {
@@ -120,6 +124,7 @@ impl ReaderView {
             old_deadline: None,
             drag: DragKind::None,
             heading: 1.0,
+            wanted: None,
         };
         view.relayout();
         view
@@ -204,14 +209,17 @@ impl ReaderView {
         )
     }
 
-    /// Keeps the position within the content; returns whether it moved.
-    pub(crate) fn clamp_position(&mut self) -> bool {
+    /// Keeps the position within the content; returns which axes were out of it.
+    pub(crate) fn clamp_position(&mut self) -> (bool, bool) {
         let before = (self.offset, self.pan);
         let (mx, my) = self.scroll_max();
         self.offset = (self.offset.0.clamp(0.0, mx), self.offset.1.clamp(0.0, my));
         let (px, py) = self.pan_max();
         self.pan = (self.pan.0.clamp(0.0, px), self.pan.1.clamp(0.0, py));
-        before != (self.offset, self.pan)
+        (
+            before.0.0 != self.offset.0 || before.1.0 != self.pan.0,
+            before.0.1 != self.offset.1 || before.1.1 != self.pan.1,
+        )
     }
 
     /// The current page: the one under the vertical center in scroll mode.
@@ -223,8 +231,14 @@ impl ReaderView {
         }
     }
 
-    /// Reading position: page and fraction of it at the top edge of the view.
+    /// Reading position: the one asked for, or once the reader moved, the
+    /// page and fraction of it at the top edge of the view.
     pub fn anchor(&self) -> Anchor {
+        self.wanted.unwrap_or_else(|| self.shown_anchor())
+    }
+
+    /// Page and fraction of it at the top edge of the view.
+    pub fn shown_anchor(&self) -> Anchor {
         if self.is_scroll() {
             let (page, frac) = self.stack.anchor_at(self.offset.1);
             Anchor::Fixed {
@@ -249,6 +263,10 @@ impl ReaderView {
         };
         let page = (page as usize).min(self.sizes.len().saturating_sub(1));
         self.motion = Motion::Still;
+        self.wanted = Some(Anchor::Fixed {
+            page: page as u32,
+            frac,
+        });
         if self.is_scroll() {
             self.offset.1 = self.stack.offset_of(page, frac);
         } else {
@@ -262,9 +280,35 @@ impl ReaderView {
     /// Runs `change` and puts the reader back on the same position.
     fn anchored(&mut self, change: impl FnOnce(&mut Self)) {
         let anchor = self.anchor();
+        // The point across the page at the center of the view, for a zoomed one.
+        let across = (self.left() + self.vw() / 2.0) / self.shown_width().max(1.0);
         change(self);
         self.relayout();
         self.restore(anchor);
+        let left = across * self.shown_width() - self.vw() / 2.0;
+        if self.is_scroll() {
+            self.offset.0 = left;
+        } else {
+            self.pan.0 = left;
+        }
+        self.clamp_position();
+    }
+
+    fn left(&self) -> f64 {
+        if self.is_scroll() {
+            self.offset.0
+        } else {
+            self.pan.0
+        }
+    }
+
+    /// Width of the content at the current zoom.
+    fn shown_width(&self) -> f64 {
+        f64::from(if self.is_scroll() {
+            self.stack.width
+        } else {
+            self.paged_px(self.page, self.zoom).0
+        })
     }
 
     pub fn resize(&mut self, viewport: (u32, u32), scale: f64) {
@@ -278,15 +322,32 @@ impl ReaderView {
         });
     }
 
-    /// New sizes for some pages (measured or relaid out).
+    /// Real sizes of some pages, measured in the background: what is on
+    /// screen stays in place and goes on moving.
     pub fn update_sizes(&mut self, changes: &[(usize, PageSize)]) {
-        self.anchored(|v| {
-            for &(page, size) in changes {
-                if let Some(slot) = v.sizes.get_mut(page) {
-                    *slot = size;
-                }
+        let anchor = self.anchor();
+        let (offset, pan, motion) = (self.offset, self.pan, self.motion);
+        for &(page, size) in changes {
+            if let Some(slot) = self.sizes.get_mut(page) {
+                *slot = size;
             }
-        });
+        }
+        self.relayout();
+        if self.is_scroll() {
+            let moving = motion.is_moving() || self.drag != DragKind::None;
+            self.restore(anchor);
+            self.offset.0 = offset.0;
+            if moving {
+                self.wanted = None;
+            }
+            self.motion = motion;
+            self.motion.shift((0.0, self.offset.1 - offset.1));
+        } else if self.wanted.is_some() {
+            self.restore(anchor);
+        } else {
+            self.pan = pan;
+        }
+        self.clamp_position();
     }
 
     pub fn set_config(&mut self, cfg: ViewConfig) {
@@ -307,6 +368,7 @@ impl ReaderView {
     /// Jumps to the top of `page`.
     pub fn goto(&mut self, page: usize) {
         self.turn.finish_now();
+        self.turn.cancel();
         self.drag = DragKind::None;
         if !self.is_scroll() && page != self.page {
             self.zoom = 1.0;
@@ -340,9 +402,16 @@ impl ReaderView {
         let fx = (focal.0 - target.rect.x) / target.rect.width;
         let fy = (focal.1 - target.rect.y) / target.rect.height;
         if (zoom - self.zoom).abs() > 1e-9 {
-            self.old = before.iter().map(|p| (p.page, p.px)).collect();
+            // Tiles still kept from the zoom before: those of the current one
+            // are not all drawn, the older ones remain the best to stretch.
+            for placed in &before {
+                if !self.old.iter().any(|(page, _)| *page == placed.page) {
+                    self.old.push((placed.page, placed.px));
+                }
+            }
             self.old_deadline = Some(Instant::now() + OLD_TILES_TIMEOUT);
         }
+        self.wanted = None;
         self.zoom = zoom;
         self.motion = Motion::Still;
         self.relayout();
