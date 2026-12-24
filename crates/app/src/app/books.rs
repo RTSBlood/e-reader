@@ -176,17 +176,17 @@ impl App {
                 .filter(|b| !b.missing)
                 .map(|b| b.path.clone());
             if let Some(path) = path {
-                self.probe(path);
+                self.probe(path, Priority::Background);
             }
         }
         self.refresh_library();
     }
 
     /// Asks the document thread to probe a file for the library.
-    pub(super) fn probe(&self, path: PathBuf) {
+    pub(super) fn probe(&self, path: PathBuf, priority: Priority) {
         let covers = self.dirs.covers();
         self.worker
-            .submit(Priority::Background, Box::new(ProbeBook { path, covers }));
+            .submit(priority, Box::new(ProbeBook { path, covers }));
     }
 
     pub(super) fn book_probed(self: &Rc<Self>, path: PathBuf, result: Result<Probe, ErrorCode>) {
@@ -268,7 +268,7 @@ impl App {
                     .map(|b| b.path.clone())
                     .collect();
                 for path in found.into_iter().filter(|p| !known.contains(p)) {
-                    app.probe(path);
+                    app.probe(path, Priority::Scan);
                 }
             },
         );
@@ -380,7 +380,7 @@ impl App {
     #[cfg(feature = "devtools")]
     pub fn add_path(&self, path: PathBuf) {
         if !self.library.borrow().books.iter().any(|b| b.path == path) {
-            self.probe(path);
+            self.probe(path, Priority::Background);
         }
     }
 }

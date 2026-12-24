@@ -85,8 +85,14 @@ impl Canvas {
             (x * self.scale).round() as i32,
             (y * self.scale).round() as i32,
         );
-        for py in 0..height {
-            for px in 0..width {
+        // Only the part of the image that the tile shows.
+        let within = |origin: i32, tile: u32, tile_size: u32, size: u32| {
+            let start = (tile as i32 - origin).clamp(0, size as i32) as u32;
+            let end = ((tile + tile_size) as i32 - origin).clamp(0, size as i32) as u32;
+            start..end
+        };
+        for py in within(y0, self.rect.y, self.rect.height, height) {
+            for px in within(x0, self.rect.x, self.rect.width, width) {
                 let i = ((py * width + px) * 4) as usize;
                 let color = [rgba[i], rgba[i + 1], rgba[i + 2]];
                 self.blend(x0 + px as i32, y0 + py as i32, color, rgba[i + 3]);

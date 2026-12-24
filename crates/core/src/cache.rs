@@ -10,6 +10,8 @@ pub mod budgets {
     pub const TILES: usize = if cfg!(target_os = "android") { 64 } else { 192 } * MIB;
     /// Decoded source images kept by the document thread.
     pub const SOURCES: usize = if cfg!(target_os = "android") { 64 } else { 160 } * MIB;
+    /// Typeset text of an EPUB kept by the document thread.
+    pub const TYPESET: usize = if cfg!(target_os = "android") { 16 } else { 48 } * MIB;
     /// Decoded covers shown by the library.
     pub const COVERS: usize = 48;
 }

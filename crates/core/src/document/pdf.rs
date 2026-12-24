@@ -31,6 +31,11 @@ const MAX_OUTLINE: usize = 5000;
 const MAX_OUTLINE_DEPTH: u32 = 32;
 /// Characters of context on each side of a search hit.
 const EXCERPT: usize = 40;
+const A4: PageSize = PageSize {
+    width: 595.0,
+    height: 842.0,
+    exact: true,
+};
 
 /// A full-width band of a rendered page: page, page size, top and height.
 type StripKey = (usize, u32, u32, u32, u32);
@@ -141,9 +146,18 @@ impl PdfDoc {
             .map_err(|err| map_error(err, password.is_some()))?;
         let pages = document.pages();
         let mut sizes = Vec::with_capacity(usize::try_from(pages.len()).unwrap_or(0));
+        let mut last = None;
         for index in pages.as_range() {
-            let rect = pages.page_size(index).map_err(DocError::corrupt)?;
-            sizes.push(PageSize::new(rect.width().value, rect.height().value, true).sanitized());
+            // A page that cannot be read (truncated file) takes the size of
+            // the one before it, and shows an error in its place.
+            if let Ok(rect) = pages.page_size(index) {
+                last =
+                    Some(PageSize::new(rect.width().value, rect.height().value, true).sanitized());
+            }
+            sizes.push(last.unwrap_or(A4));
+        }
+        if last.is_none() {
+            return Err(DocError::corrupt("no readable page"));
         }
         let meta = |tag| {
             document
@@ -277,66 +291,122 @@ impl Document for PdfDoc {
     fn outline(&mut self) -> Result<Vec<OutlineItem>, DocError> {
         let mut items = Vec::new();
         let root = self.document.bookmarks().root();
-        self.outline_level(root, 0, &mut items);
+        let mut left = MAX_OUTLINE;
+        self.outline_level(root, 0, &mut left, &mut items);
         Ok(items)
     }
 
     fn search(&mut self, section: usize, query: &str) -> Result<Vec<SearchHit>, DocError> {
-        let full = self.page(section)?.text().map_err(DocError::corrupt)?.all();
-        let bounds = self.match_bounds(section, query)?;
-        let height = self.page_size(section).height;
-        Ok(super::find_in_text(&full, query, EXCERPT)
+        let page = self.page(section)?;
+        let text = page.text().map_err(DocError::corrupt)?;
+        let matches = super::find_in_text(&text.inside_rect(everywhere()), query, EXCERPT);
+        if matches.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bounds = match_bounds(page, &text, query);
+        Ok(matches
             .into_iter()
             .enumerate()
-            .map(|(i, (before, matched, after))| {
+            .map(|(i, found)| {
                 // The top of the n-th match found by PDFium positions the hit.
                 let frac = bounds
                     .get(i)
-                    .and_then(|rects| rects.iter().map(|r| r.top().value).reduce(f32::max))
-                    .map_or(0.0, |top| ((height - top) / height).clamp(0.0, 1.0));
+                    .and_then(|rects| rects.iter().map(|r| r.y0).reduce(f32::min))
+                    .map_or(0.0, |top| top.clamp(0.0, 1.0));
                 SearchHit {
                     page: section,
                     target: Anchor::Fixed {
                         page: section as u32,
                         frac,
                     },
-                    before,
-                    matched,
-                    after,
+                    before: found.before,
+                    matched: found.matched,
+                    after: found.after,
                 }
             })
             .collect())
     }
 
     fn highlights(&mut self, page: usize, query: &str) -> Result<Vec<RectNorm>, DocError> {
-        let size = self.page_size(page);
-        let (w, h) = (size.width, size.height);
-        Ok(self
-            .match_bounds(page, query)?
+        let page = self.page(page)?;
+        let text = page.text().map_err(DocError::corrupt)?;
+        Ok(match_bounds(page, &text, query)
             .into_iter()
             .flatten()
+            // Text cut off by the crop box is not on the page.
+            .filter(|r| r.x1 > 0.0 && r.y1 > 0.0 && r.x0 < 1.0 && r.y0 < 1.0)
             .map(|r| RectNorm {
-                x0: r.left().value / w,
-                y0: (h - r.top().value) / h,
-                x1: r.right().value / w,
-                y1: (h - r.bottom().value) / h,
+                x0: r.x0.max(0.0),
+                y0: r.y0.max(0.0),
+                x1: r.x1.min(1.0),
+                y1: r.y1.min(1.0),
             })
             .collect())
     }
 }
 
+/// A rectangle around any text: a page may be rotated, cropped, or have its
+/// origin anywhere, which its size does not tell.
+fn everywhere() -> PdfRect {
+    const FAR: f32 = 1.0e6;
+    PdfRect::new_from_values(-FAR, -FAR, FAR, FAR)
+}
+
+/// Bounds of every match of `query` on `page` as fractions of the displayed
+/// page (PDFium search, case-insensitive).
+fn match_bounds(page: &PdfPage<'_>, text: &PdfPageText<'_>, query: &str) -> Vec<Vec<RectNorm>> {
+    let Ok(search) = text.search(query.trim(), &PdfSearchOptions::new()) else {
+        return Vec::new();
+    };
+    search
+        .iter(PdfSearchDirection::SearchForward)
+        .take(super::MAX_HITS)
+        .map(|segments| {
+            segments
+                .iter()
+                .filter_map(|s| displayed(page, &s.bounds()))
+                .collect()
+        })
+        .collect()
+}
+
+/// A rectangle of the page's own coordinates as fractions of the page as it
+/// is displayed, after its rotation and crop box.
+fn displayed(page: &PdfPage<'_>, rect: &PdfRect) -> Option<RectNorm> {
+    /// Side of the imaginary bitmap that PDFium converts to: fine enough for a highlight.
+    const SIDE: Pixels = 20_000;
+    let config = PdfRenderConfig::new().set_fixed_size(SIDE, SIDE);
+    let corner = |x, y| {
+        let (x, y) = page.points_to_pixels(x, y, &config).ok()?;
+        Some((x as f32 / SIDE as f32, y as f32 / SIDE as f32))
+    };
+    let (ax, ay) = corner(rect.left(), rect.top())?;
+    let (bx, by) = corner(rect.right(), rect.bottom())?;
+    Some(RectNorm {
+        x0: ax.min(bx),
+        y0: ay.min(by),
+        x1: ax.max(bx),
+        y1: ay.max(by),
+    })
+}
+
 impl PdfDoc {
+    /// Reads a level of bookmarks and what is below. `left` counts the
+    /// bookmarks still accepted, kept or not: in a hostile document they can
+    /// point to each other in a circle.
     fn outline_level(
         &self,
         first: Option<PdfBookmark<'_>>,
         level: u32,
+        left: &mut usize,
         out: &mut Vec<OutlineItem>,
     ) {
         let mut next = first;
         while let Some(bookmark) = next {
-            if out.len() >= MAX_OUTLINE {
+            if *left == 0 {
                 return;
             }
+            *left -= 1;
             let page = bookmark.destination().and_then(|d| d.page_index().ok());
             if let Some(page) = page {
                 out.push(OutlineItem {
@@ -349,25 +419,10 @@ impl PdfDoc {
                 });
             }
             if level < MAX_OUTLINE_DEPTH {
-                self.outline_level(bookmark.first_child(), level + 1, out);
+                self.outline_level(bookmark.first_child(), level + 1, left, out);
             }
             next = bookmark.next_sibling();
         }
-    }
-
-    /// Bounds of every match of `query` on `page`, in PDF points (PDFium search,
-    /// case-insensitive).
-    fn match_bounds(&mut self, page: usize, query: &str) -> Result<Vec<Vec<PdfRect>>, DocError> {
-        let page = self.page(page)?;
-        let text = page.text().map_err(DocError::corrupt)?;
-        let Ok(search) = text.search(query, &PdfSearchOptions::new()) else {
-            return Ok(Vec::new());
-        };
-        Ok(search
-            .iter(PdfSearchDirection::SearchForward)
-            .take(super::MAX_HITS)
-            .map(|segments| segments.iter().map(|s| s.bounds()).collect())
-            .collect())
     }
 
     /// Renders rows `[top, top + height)` of the page drawn at `page_px`, as opaque RGBA.

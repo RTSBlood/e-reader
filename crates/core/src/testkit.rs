@@ -504,6 +504,51 @@ pub fn write_encrypted_pdf(path: &Path, password: &str) -> std::io::Result<()> {
     std::fs::write(path, out)
 }
 
+/// Writes a one-page PDF showing `text` at `at`, in the coordinates of the
+/// page. `page` completes the page dictionary (boxes, rotation) and `outline`
+/// adds objects from number 6, the first being the root of the bookmarks.
+pub fn write_text_pdf(
+    path: &Path,
+    page: &str,
+    at: (i32, i32),
+    text: &str,
+    outline: &[&str],
+) -> std::io::Result<()> {
+    let content = format!("BT /F1 24 Tf {} {} Td ({text}) Tj ET", at.0, at.1);
+    let root = if outline.is_empty() {
+        ""
+    } else {
+        " /Outlines 6 0 R"
+    };
+    let mut objects = vec![
+        format!("<< /Type /Catalog /Pages 2 0 R{root} >>"),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R {page} /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ),
+    ];
+    objects.extend(outline.iter().map(|o| o.to_string()));
+    let mut out = String::from("%PDF-1.7\n");
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out += &format!("{} 0 obj\n{object}\nendobj\n", index + 1);
+    }
+    let table = out.len();
+    let count = objects.len() + 1;
+    out += &format!("xref\n0 {count}\n0000000000 65535 f \n");
+    for offset in offsets {
+        out += &format!("{offset:010} 00000 n \n");
+    }
+    out += &format!("trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF");
+    std::fs::write(path, out)
+}
+
 /// Writes an EPUB 3 of `chapters` chapters of placeholder text with
 /// headings, lists, a quotation, an image, a table of contents and a cover.
 pub fn write_epub(path: &Path, chapters: u32) -> std::io::Result<()> {
@@ -560,6 +605,46 @@ pub fn write_epub(path: &Path, chapters: u32) -> std::io::Result<()> {
         )
         .map_err(std::io::Error::other)?;
     put(&mut zip, "OEBPS/images/figure.png", &figure)?;
+    zip.finish().map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+/// Writes an EPUB whose chapters have the given bodies (XHTML), with `files`
+/// next to them in the archive.
+pub fn write_epub_of(
+    path: &Path,
+    chapters: &[&str],
+    files: &[(&str, &[u8])],
+) -> std::io::Result<()> {
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path)?);
+    let options = zip::write::SimpleFileOptions::default();
+    let mut put = |name: &str, data: &[u8]| -> std::io::Result<()> {
+        zip.start_file(name, options)
+            .map_err(std::io::Error::other)?;
+        zip.write_all(data)
+    };
+    put("mimetype", b"application/epub+zip")?;
+    put(
+        "META-INF/container.xml",
+        br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+    )?;
+    let (mut manifest, mut spine) = (String::new(), String::new());
+    for (n, body) in chapters.iter().enumerate() {
+        manifest +=
+            &format!(r#"<item id="c{n}" href="c{n}.xhtml" media-type="application/xhtml+xml"/>"#);
+        spine += &format!(r#"<itemref idref="c{n}"/>"#);
+        let html = format!(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>c</title></head><body>{body}</body></html>"#
+        );
+        put(&format!("c{n}.xhtml"), html.as_bytes())?;
+    }
+    let opf = format!(
+        r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Test</dc:title></metadata><manifest>{manifest}</manifest><spine>{spine}</spine></package>"#
+    );
+    put("book.opf", opf.as_bytes())?;
+    for (name, data) in files {
+        put(name, data)?;
+    }
     zip.finish().map_err(std::io::Error::other)?;
     Ok(())
 }

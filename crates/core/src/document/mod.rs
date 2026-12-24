@@ -100,19 +100,31 @@ pub struct SearchHit {
     pub after: String,
 }
 
+/// Pages tried to make a cover.
+const COVER_TRIES: usize = 4;
+
 /// Most search hits kept for one query.
 pub const MAX_HITS: usize = 500;
 
+/// An occurrence of a query in a text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextMatch {
+    /// Position of the match, in characters.
+    pub start: usize,
+    pub before: String,
+    pub matched: String,
+    pub after: String,
+}
+
 /// Case-insensitive occurrences of `query` in `text`, without regular
-/// expressions, each with up to `context` characters before and after.
-pub fn find_in_text(text: &str, query: &str, context: usize) -> Vec<(String, String, String)> {
+/// expressions, each with up to `context` characters before and after. Any
+/// white space matches any other (a no-break space, the end of a line).
+pub fn find_in_text(text: &str, query: &str, context: usize) -> Vec<TextMatch> {
     let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
-    let chars: Vec<char> = text
-        .chars()
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .collect();
+    let space = |c: char| if c.is_whitespace() { ' ' } else { c };
+    let chars: Vec<char> = text.chars().map(space).collect();
     let folded: Vec<char> = chars.iter().map(|&c| fold(c)).collect();
-    let needle: Vec<char> = query.trim().chars().map(fold).collect();
+    let needle: Vec<char> = query.trim().chars().map(space).map(fold).collect();
     let mut hits = Vec::new();
     if needle.is_empty() || needle.len() > folded.len() {
         return hits;
@@ -125,7 +137,12 @@ pub fn find_in_text(text: &str, query: &str, context: usize) -> Vec<(String, Str
             let after: String = chars[end..(end + context).min(chars.len())]
                 .iter()
                 .collect();
-            hits.push((before, chars[i..end].iter().collect(), after));
+            hits.push(TextMatch {
+                start: i,
+                before,
+                matched: chars[i..end].iter().collect(),
+                after,
+            });
             i = end;
         } else {
             i += 1;
@@ -155,6 +172,9 @@ pub enum DocError {
     EngineMissing,
     #[error("input/output error: {0}")]
     Io(std::io::Error),
+    /// The opening was given up; nobody waits for the result.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 impl From<std::io::Error> for DocError {
@@ -192,7 +212,7 @@ impl DocError {
             DocError::Drm => ErrorCode::Drm,
             DocError::TooLarge => ErrorCode::TooLarge,
             DocError::EngineMissing => ErrorCode::EngineMissing,
-            DocError::Io(_) => ErrorCode::Io,
+            DocError::Io(_) | DocError::Cancelled => ErrorCode::Io,
         }
     }
 
@@ -264,13 +284,27 @@ pub trait Document {
         let (page, frac) = self.resolve(anchor);
         ((page as f32 + frac) / (count - 1) as f32).clamp(0.0, 1.0)
     }
-    /// Cover image fitted into `max_width × max_height`; a page taller than
-    /// the box shows its top part at the full width of the box.
+    /// Cover image fitted into `max_width × max_height`: the first page that
+    /// can be drawn.
     fn cover(&mut self, max_width: u32, max_height: u32) -> Result<Bitmap, DocError> {
-        if self.page_count() == 0 {
-            return Err(DocError::corrupt("no page"));
+        let mut result = Err(DocError::corrupt("no page"));
+        for page in 0..self.page_count().min(COVER_TRIES) {
+            result = self.thumbnail(page, max_width, max_height);
+            if result.is_ok() {
+                break;
+            }
         }
-        let size = self.page_size(0).sanitized();
+        result
+    }
+    /// A page fitted into `max_width × max_height`; a page taller than the
+    /// box shows its top part at the full width of the box.
+    fn thumbnail(
+        &mut self,
+        page: usize,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<Bitmap, DocError> {
+        let size = self.page_size(page).sanitized();
         let box_aspect = f64::from(max_height) / f64::from(max_width.max(1));
         let (page_px, rect) = if size.aspect() > box_aspect {
             let w = max_width.max(1);
@@ -283,7 +317,7 @@ pub trait Document {
             ((w, h), RectPx::new(0, 0, w, h))
         };
         self.render(&RenderRequest {
-            page: 0,
+            page,
             page_px,
             rect,
             filter: PageFilter::None,
@@ -293,6 +327,8 @@ pub trait Document {
 
 /// Reports the progress of a long opening, from 0 to 1.
 pub type ProgressFn = Box<dyn FnMut(f32) + Send>;
+/// Whether a long opening should stop.
+pub type CancelledFn = Box<dyn Fn() -> bool + Send>;
 
 /// Everything the document thread needs to open documents.
 pub struct OpenContext {
@@ -303,6 +339,11 @@ pub struct OpenContext {
     pub cache_dir: PathBuf,
     /// Set while a document opens, for long openings (CBR extraction).
     pub progress: Option<ProgressFn>,
+    /// Tells a long opening to give up: its document is no longer wanted.
+    pub cancelled: Option<CancelledFn>,
+    /// Opens only to read the metadata and the cover of a book: a CBR is
+    /// then read in memory instead of being extracted.
+    pub probing: bool,
 }
 
 impl OpenContext {
@@ -312,7 +353,13 @@ impl OpenContext {
             pdf: None,
             cache_dir,
             progress: None,
+            cancelled: None,
+            probing: false,
         }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.as_ref().is_some_and(|cancelled| cancelled())
     }
 
     pub fn report_progress(&mut self, fraction: f32) {
@@ -389,7 +436,7 @@ pub fn open(
         Err(err @ (DocError::PasswordRequired | DocError::PasswordIncorrect | DocError::Drm)) => {
             Err(err)
         }
-        Err(err @ (DocError::EngineMissing | DocError::NotFound)) => Err(err),
+        Err(err @ (DocError::EngineMissing | DocError::NotFound | DocError::Cancelled)) => Err(err),
         Err(err) => match sniff_format(path) {
             Some(format) if Some(format) != by_extension => open_as(format, path, ctx, password),
             _ => Err(err),
@@ -412,6 +459,8 @@ fn open_as(
         Format::Cbz => Ok(Box::new(archive::open_cbz(path)?)),
         Format::ImageFolder => Ok(Box::new(images::open_folder(path)?)),
         #[cfg(feature = "cbr")]
+        Format::Cbr if ctx.probing => cbr::open_to_probe(path, ctx),
+        #[cfg(feature = "cbr")]
         Format::Cbr => Ok(Box::new(cbr::open_cbr(path, ctx)?)),
         #[cfg(not(feature = "cbr"))]
         Format::Cbr => Err(DocError::Unsupported),
@@ -429,12 +478,36 @@ mod tests {
         assert_eq!(hits.len(), 3);
         assert_eq!(
             hits[0],
-            ("Le ".to_string(), "Chat".to_string(), " et".to_string())
+            TextMatch {
+                start: 3,
+                before: "Le ".to_string(),
+                matched: "Chat".to_string(),
+                after: " et".to_string()
+            }
         );
-        assert_eq!(hits[2].0, "Un ");
+        assert_eq!(hits[2].before, "Un ");
+        assert_eq!(
+            hits.iter().map(|h| h.start).collect::<Vec<_>>(),
+            [3, 14, 23]
+        );
         assert!(find_in_text("abc", "", 3).is_empty());
         assert!(find_in_text("ab", "abc", 3).is_empty());
         assert_eq!(find_in_text("Éte été ÉTÉ", "été", 0).len(), 2);
+    }
+
+    #[test]
+    fn any_white_space_matches_in_a_search() {
+        let text = "Pas là. Pourquoi pas\u{a0}? Et\u{202f}! la\nfin";
+        let starts = |query| -> Vec<usize> {
+            find_in_text(text, query, 5)
+                .iter()
+                .map(|h| h.start)
+                .collect()
+        };
+        assert_eq!(starts("pas ?"), [17]);
+        assert_eq!(starts("PAS\u{a0}?"), [17]);
+        assert_eq!(starts("et !"), [23]);
+        assert_eq!(starts("la fin"), [28]);
     }
 
     #[test]

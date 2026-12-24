@@ -205,7 +205,7 @@ pub fn read_text<R: Read + Seek>(zip: &mut ZipArchive<R>, path: &str) -> Result<
     Ok(decode_text(&bytes))
 }
 
-fn find_entry<R: Read + Seek>(zip: &ZipArchive<R>, path: &str) -> Option<usize> {
+pub(super) fn find_entry<R: Read + Seek>(zip: &ZipArchive<R>, path: &str) -> Option<usize> {
     zip.index_for_name(path).or_else(|| {
         (0..zip.len()).find(|&i| {
             zip.name_for_index(i)

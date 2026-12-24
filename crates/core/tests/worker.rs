@@ -131,6 +131,117 @@ fn survives_panics_and_resumes_sliced_jobs() {
     }
 }
 
+/// Never ends by itself; sends a message at each slice.
+struct Endless;
+
+impl Job for Endless {
+    fn run(&mut self, state: &mut DocState, _: Instant, emit: &dyn Fn(WorkerEvent)) -> Progress {
+        std::thread::sleep(Duration::from_millis(5));
+        emit(WorkerEvent::JobDone {
+            epoch: state.epoch,
+            result: Box::new(()),
+        });
+        Progress::Again
+    }
+}
+
+#[test]
+fn cancelling_stops_the_running_job_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, rx) = spawn(dir.path());
+    worker.submit(Priority::Interactive, Box::new(Endless));
+    next(&rx);
+    worker.cancel_interactive();
+    // The slice in progress may end, nothing more.
+    let extra = std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(200)).ok()).count();
+    assert!(extra <= 1, "{extra} more slices");
+    assert!(worker.is_idle());
+}
+
+#[test]
+fn cancelling_a_search_keeps_the_pagination() {
+    use e_reader_core::document::LayoutParams;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    testkit::write_epub(&path, 40).unwrap();
+    let (worker, rx) = spawn(dir.path());
+    worker.open(path, None);
+    assert!(matches!(next(&rx), WorkerEvent::Opened { .. }));
+    let epoch = worker.relayout(LayoutParams {
+        width: 400.0,
+        height: 600.0,
+        font_size: 18.0,
+        line_height: 1.5,
+        margin: 20.0,
+        scale: 1.0,
+        ..Default::default()
+    });
+    loop {
+        worker.cancel_interactive();
+        match next(&rx) {
+            WorkerEvent::LayoutProgress { .. } => {}
+            WorkerEvent::LayoutReady { epoch: e, map, .. } => {
+                assert_eq!(e, epoch);
+                assert_eq!(map.lengths.len(), 40);
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_opening_nobody_waits_for_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("comic.cbz");
+    testkit::write_cbz(&path, 1, false).unwrap();
+    let (worker, rx) = spawn(dir.path());
+    // Keeps the thread busy while the openings are queued.
+    worker.submit(Priority::Interactive, Box::new(Endless));
+    next(&rx);
+    worker.open(path.clone(), None);
+    worker.close();
+    let last = worker.open(path, None);
+    let opened: Vec<u64> = std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(400)).ok())
+        .filter_map(|event| match event {
+            WorkerEvent::Opened { epoch, .. } => Some(epoch),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opened, [last]);
+}
+
+#[test]
+fn covers_do_not_wait_for_a_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, rx) = spawn(dir.path());
+    struct Named(&'static str);
+    impl Job for Named {
+        fn run(&mut self, _: &mut DocState, _: Instant, emit: &dyn Fn(WorkerEvent)) -> Progress {
+            std::thread::sleep(Duration::from_millis(20));
+            emit(WorkerEvent::JobDone {
+                epoch: 0,
+                result: Box::new(self.0),
+            });
+            Progress::Done
+        }
+    }
+    for _ in 0..10 {
+        worker.submit(Priority::Scan, Box::new(Named("scan")));
+    }
+    worker.submit(Priority::Background, Box::new(Named("cover")));
+    let order: Vec<&str> = (0..11)
+        .map(|_| match next(&rx) {
+            WorkerEvent::JobDone { result, .. } => *result.downcast_ref::<&str>().unwrap(),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert!(
+        order.iter().position(|n| *n == "cover").unwrap() <= 1,
+        "{order:?}"
+    );
+}
+
 #[test]
 fn probes_books_and_writes_covers() {
     use e_reader_core::worker::books::{LoadCover, ProbeBook};

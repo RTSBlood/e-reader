@@ -2,7 +2,8 @@
 //! every operation on documents, by priority.
 //!
 //! Priorities, highest first: control (open, close, relayout) in arrival
-//! order; visible tiles; preload tiles; interactive jobs; background jobs.
+//! order; visible tiles; preload tiles; pagination; interactive jobs;
+//! background jobs; scans of folders.
 //! Tile lists are replaced as a whole, so a tile nobody needs any more is
 //! never rendered. Long jobs run in slices of at most [`SLICE`] so that
 //! visible tiles always come first. Every job runs under `catch_unwind`: a
@@ -19,7 +20,7 @@ use crate::view::tiles::TileKey;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,8 @@ use std::time::{Duration, Instant};
 pub const SLICE: Duration = Duration::from_millis(30);
 /// Pages measured per batch.
 const MEASURE_BATCH: usize = 16;
+/// Time given to the running task to finish when the application quits.
+const QUIT_DELAY: Duration = Duration::from_secs(1);
 
 /// Results sent back to the interface thread.
 #[derive(Debug)]
@@ -46,13 +49,11 @@ pub enum WorkerEvent {
         epoch: u64,
         done: f32,
     },
-    /// New pages of a reflowable document: sizes, (chapter, first character)
-    /// of each page and length of each chapter.
+    /// New pages of a reflowable document: their sizes and positions.
     LayoutReady {
         epoch: u64,
         sizes: Vec<PageSize>,
-        starts: Vec<(u32, u32)>,
-        lengths: Vec<u32>,
+        map: crate::view::ReflowMap,
     },
     OpenFailed {
         epoch: u64,
@@ -133,13 +134,20 @@ pub trait Job: Send {
         deadline: Instant,
         emit: &dyn Fn(WorkerEvent),
     ) -> Progress;
+
+    /// Tells the interface that the job panicked, if it waits for a result.
+    fn failed(&self, _emit: &dyn Fn(WorkerEvent)) {}
 }
 
 /// Priority of a submitted job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
+    /// Something the user waits for in the reader.
     Interactive,
+    /// Covers, and the book being opened.
     Background,
+    /// Books found in folders, possibly by the hundred.
+    Scan,
 }
 
 enum Control {
@@ -157,19 +165,37 @@ enum Control {
     },
 }
 
+impl Control {
+    fn epoch(&self) -> u64 {
+        match self {
+            Control::Open { epoch, .. }
+            | Control::Close { epoch }
+            | Control::Relayout { epoch, .. } => *epoch,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Queue {
     control: VecDeque<Control>,
     visible: VecDeque<TileKey>,
     preload: VecDeque<TileKey>,
+    /// The tile being rendered: asking for it again would render it twice.
+    rendering: Option<TileKey>,
+    layout: Option<Box<dyn Job>>,
     interactive: VecDeque<Box<dyn Job>>,
     background: VecDeque<Box<dyn Job>>,
+    scan: VecDeque<Box<dyn Job>>,
+    /// Counts the cancellations: a running job of an older generation is
+    /// not queued again.
+    generation: u64,
     shutdown: bool,
 }
 
 enum Task {
     Control(Control),
     Tile(TileKey),
+    Layout(Box<dyn Job>),
     Job(Box<dyn Job>, Priority),
 }
 
@@ -183,28 +209,45 @@ impl Queue {
             .pop_front()
             .or_else(|| self.preload.pop_front())
         {
+            self.rendering = Some(key);
             return Some(Task::Tile(key));
         }
-        if let Some(job) = self.interactive.pop_front() {
-            return Some(Task::Job(job, Priority::Interactive));
+        if let Some(job) = self.layout.take() {
+            return Some(Task::Layout(job));
         }
-        self.background
-            .pop_front()
-            .map(|job| Task::Job(job, Priority::Background))
+        [Priority::Interactive, Priority::Background, Priority::Scan]
+            .into_iter()
+            .find_map(|priority| Some(Task::Job(self.jobs(priority).pop_front()?, priority)))
+    }
+
+    fn jobs(&mut self, priority: Priority) -> &mut VecDeque<Box<dyn Job>> {
+        match priority {
+            Priority::Interactive => &mut self.interactive,
+            Priority::Background => &mut self.background,
+            Priority::Scan => &mut self.scan,
+        }
     }
 
     fn is_empty(&self) -> bool {
         self.control.is_empty()
             && self.visible.is_empty()
             && self.preload.is_empty()
+            && self.layout.is_none()
             && self.interactive.is_empty()
             && self.background.is_empty()
+            && self.scan.is_empty()
     }
 
     fn drop_document_work(&mut self) {
         self.visible.clear();
         self.preload.clear();
+        self.layout = None;
+        self.cancel_interactive();
+    }
+
+    fn cancel_interactive(&mut self) {
         self.interactive.clear();
+        self.generation += 1;
     }
 }
 
@@ -212,10 +255,13 @@ struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
     epoch: AtomicU64,
+    /// Epoch of the latest open or close: an older opening is not wanted any more.
+    document: AtomicU64,
+    stopping: AtomicBool,
     /// Page the reader shows, to measure pages nearest to it first.
     current_page: AtomicUsize,
     /// A task is running.
-    busy: std::sync::atomic::AtomicBool,
+    busy: AtomicBool,
 }
 
 impl Shared {
@@ -240,8 +286,10 @@ impl Worker {
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
             epoch: AtomicU64::new(0),
+            document: AtomicU64::new(0),
+            stopping: AtomicBool::new(false),
             current_page: AtomicUsize::new(0),
-            busy: std::sync::atomic::AtomicBool::new(false),
+            busy: AtomicBool::new(false),
         });
         let thread_shared = shared.clone();
         let thread = std::thread::Builder::new()
@@ -258,9 +306,16 @@ impl Worker {
         self.shared.wake.notify_one();
     }
 
+    /// New epoch for another document, or none: gives up the current opening.
+    fn new_document(&self) -> u64 {
+        let epoch = self.shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.shared.document.store(epoch, Ordering::SeqCst);
+        epoch
+    }
+
     /// Opens a document, replacing the current one; returns its epoch.
     pub fn open(&self, path: PathBuf, password: Option<String>) -> u64 {
-        let epoch = self.shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let epoch = self.new_document();
         self.shared.current_page.store(0, Ordering::Relaxed);
         self.push(|q| {
             q.drop_document_work();
@@ -285,7 +340,7 @@ impl Worker {
 
     /// Closes the current document and forgets its pending work.
     pub fn close(&self) {
-        let epoch = self.shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let epoch = self.new_document();
         self.push(|q| {
             q.drop_document_work();
             q.control.push_back(Control::Close { epoch });
@@ -300,8 +355,14 @@ impl Worker {
     /// Replaces the tiles to render, visible ones first, each list in order.
     pub fn set_tiles(&self, visible: Vec<TileKey>, preload: Vec<TileKey>) {
         self.push(|q| {
-            q.visible = visible.into();
-            q.preload = preload.into();
+            let rendering = q.rendering;
+            let waiting = |keys: Vec<TileKey>| -> VecDeque<TileKey> {
+                keys.into_iter()
+                    .filter(|key| Some(*key) != rendering)
+                    .collect()
+            };
+            q.visible = waiting(visible);
+            q.preload = waiting(preload);
         });
     }
 
@@ -310,10 +371,7 @@ impl Worker {
     }
 
     pub fn submit(&self, priority: Priority, job: Box<dyn Job>) {
-        self.push(|q| match priority {
-            Priority::Interactive => q.interactive.push_back(job),
-            Priority::Background => q.background.push_back(job),
-        });
+        self.push(|q| q.jobs(priority).push_back(job));
     }
 
     /// Whether no task runs or waits.
@@ -322,22 +380,32 @@ impl Worker {
         queue.is_empty() && !self.shared.busy.load(Ordering::SeqCst)
     }
 
-    /// Drops the pending interactive jobs (for example a search being replaced).
+    /// Drops the interactive jobs, the running one included at the end of
+    /// its slice (for example a search being replaced).
     pub fn cancel_interactive(&self) {
-        self.push(|q| q.interactive.clear());
+        self.push(Queue::cancel_interactive);
     }
 }
 
 impl Drop for Worker {
+    /// Waits for the running task, but not for long: the application is
+    /// quitting and everything is saved.
     fn drop(&mut self) {
+        self.shared.stopping.store(true, Ordering::SeqCst);
         self.push(|q| q.shutdown = true);
+        let limit = Instant::now() + QUIT_DELAY;
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            while !thread.is_finished() && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
         }
     }
 }
 
-fn run(shared: &Shared, ctx: OpenContext, sink: Arc<EventSink>) {
+fn run(shared: &Arc<Shared>, ctx: OpenContext, sink: Arc<EventSink>) {
     let mut state = DocState {
         ctx,
         doc: None,
@@ -346,7 +414,7 @@ fn run(shared: &Shared, ctx: OpenContext, sink: Arc<EventSink>) {
     };
     let emit = |event: WorkerEvent| sink(event);
     loop {
-        let task = {
+        let (task, generation) = {
             let mut queue = shared.lock();
             loop {
                 if queue.shutdown {
@@ -354,7 +422,7 @@ fn run(shared: &Shared, ctx: OpenContext, sink: Arc<EventSink>) {
                 }
                 if let Some(task) = queue.pop() {
                     shared.busy.store(true, Ordering::SeqCst);
-                    break task;
+                    break (task, queue.generation);
                 }
                 queue = shared
                     .wake
@@ -364,7 +432,16 @@ fn run(shared: &Shared, ctx: OpenContext, sink: Arc<EventSink>) {
         };
         match task {
             Task::Control(control) => {
-                guarded(|| control_task(shared, &mut state, control, &sink), || {})
+                let epoch = control.epoch();
+                guarded(
+                    || control_task(shared, &mut state, control, &sink),
+                    || {
+                        emit(WorkerEvent::OpenFailed {
+                            epoch,
+                            error: ErrorCode::Corrupt,
+                        })
+                    },
+                )
             }
             Task::Tile(key) => {
                 if key.epoch == state.epoch {
@@ -380,22 +457,36 @@ fn run(shared: &Shared, ctx: OpenContext, sink: Arc<EventSink>) {
                         },
                     });
                 }
+                shared.lock().rendering = None;
+            }
+            Task::Layout(mut job) => {
+                if run_slice(job.as_mut(), &mut state, &emit) == Progress::Again {
+                    // Unless a new layout was asked for meanwhile. That of a
+                    // closed document stops by itself: its epoch is over.
+                    shared.lock().layout.get_or_insert(job);
+                }
             }
             Task::Job(mut job, priority) => {
                 state.current_page = shared.current_page.load(Ordering::Relaxed);
-                let deadline = Instant::now() + SLICE;
-                let progress = guarded(|| job.run(&mut state, deadline, &emit), || Progress::Done);
-                if progress == Progress::Again {
+                if run_slice(job.as_mut(), &mut state, &emit) == Progress::Again {
                     let mut queue = shared.lock();
-                    match priority {
-                        Priority::Interactive => queue.interactive.push_back(job),
-                        Priority::Background => queue.background.push_back(job),
+                    if priority != Priority::Interactive || queue.generation == generation {
+                        queue.jobs(priority).push_back(job);
                     }
                 }
             }
         }
         shared.busy.store(false, Ordering::SeqCst);
     }
+}
+
+fn run_slice(job: &mut dyn Job, state: &mut DocState, emit: &dyn Fn(WorkerEvent)) -> Progress {
+    let deadline = Instant::now() + SLICE;
+    let progress = guarded(|| Some(job.run(state, deadline, emit)), || None);
+    progress.unwrap_or_else(|| {
+        job.failed(emit);
+        Progress::Done
+    })
 }
 
 /// Runs `f`, turning a panic into the value of `fallback`.
@@ -409,7 +500,12 @@ fn guarded<T>(f: impl FnOnce() -> T, fallback: impl FnOnce() -> T) -> T {
     }
 }
 
-fn control_task(shared: &Shared, state: &mut DocState, control: Control, sink: &Arc<EventSink>) {
+fn control_task(
+    shared: &Arc<Shared>,
+    state: &mut DocState,
+    control: Control,
+    sink: &Arc<EventSink>,
+) {
     let emit = |event: WorkerEvent| sink(event);
     match control {
         Control::Open {
@@ -419,13 +515,24 @@ fn control_task(shared: &Shared, state: &mut DocState, control: Control, sink: &
         } => {
             state.doc = None;
             state.epoch = epoch;
+            let wanted = shared.clone();
+            let cancelled = move || {
+                wanted.document.load(Ordering::SeqCst) != epoch
+                    || wanted.stopping.load(Ordering::SeqCst)
+            };
+            if cancelled() {
+                return;
+            }
             log::debug!("opening {}", path.display());
+            state.ctx.probing = false;
+            state.ctx.cancelled = Some(Box::new(cancelled));
             let progress_sink = sink.clone();
             state.ctx.progress = Some(Box::new(move |done| {
                 progress_sink(WorkerEvent::OpenProgress { epoch, done })
             }));
             let opened = document::open(&path, &mut state.ctx, password.as_deref());
             state.ctx.progress = None;
+            state.ctx.cancelled = None;
             match opened {
                 Ok(doc) => {
                     let sizes = (0..doc.page_count())
@@ -445,6 +552,7 @@ fn control_task(shared: &Shared, state: &mut DocState, control: Control, sink: &
                             .push_front(Box::new(MeasurePages { epoch }));
                     }
                 }
+                Err(DocError::Cancelled) => {}
                 Err(err) => {
                     log::info!("cannot open the document: {err}");
                     emit(WorkerEvent::OpenFailed {
@@ -464,10 +572,7 @@ fn control_task(shared: &Shared, state: &mut DocState, control: Control, sink: &
                 return;
             };
             match doc.relayout(&params) {
-                Ok(_) => shared
-                    .lock()
-                    .interactive
-                    .push_front(Box::new(Paginate { epoch })),
+                Ok(_) => shared.lock().layout = Some(Box::new(Paginate { epoch })),
                 Err(err) => emit(WorkerEvent::OpenFailed {
                     epoch,
                     error: err.code(),
@@ -503,14 +608,19 @@ impl Job for Paginate {
             return Progress::Again;
         }
         let sizes = (0..doc.page_count()).map(|i| doc.page_size(i)).collect();
-        let crate::view::ReflowMap { starts, lengths } = doc.page_starts().unwrap_or_default();
         emit(WorkerEvent::LayoutReady {
             epoch: self.epoch,
             sizes,
-            starts,
-            lengths,
+            map: doc.page_starts().unwrap_or_default(),
         });
         Progress::Done
+    }
+
+    fn failed(&self, emit: &dyn Fn(WorkerEvent)) {
+        emit(WorkerEvent::OpenFailed {
+            epoch: self.epoch,
+            error: ErrorCode::Corrupt,
+        });
     }
 }
 

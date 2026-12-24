@@ -3,7 +3,7 @@
 
 use super::{DocState, Job, Progress, WorkerEvent};
 use crate::document::{
-    self, Bitmap, DocError, Format, OpenContext, format_from_path, sniff_format,
+    self, Bitmap, DocError, ErrorCode, Format, OpenContext, format_from_path, sniff_format,
 };
 use crate::fingerprint;
 use crate::library::Probe;
@@ -33,6 +33,13 @@ impl Job for ProbeBook {
             result,
         });
         Progress::Done
+    }
+
+    fn failed(&self, emit: &dyn Fn(WorkerEvent)) {
+        emit(WorkerEvent::BookProbed {
+            path: self.path.clone(),
+            result: Err(ErrorCode::Corrupt),
+        });
     }
 }
 
@@ -69,7 +76,10 @@ fn probe(path: &Path, covers: &Path, ctx: &mut OpenContext) -> Result<Probe, Doc
             .filter(|t| !t.trim().is_empty())
             .unwrap_or(fallback_title.clone())
     };
-    let mut doc = match document::open(path, ctx, None) {
+    ctx.probing = true;
+    let opened = document::open(path, ctx, None);
+    ctx.probing = false;
+    let mut doc = match opened {
         Ok(doc) => doc,
         // A protected book is still listed; it asks for its password when opened.
         Err(DocError::PasswordRequired) => {
@@ -87,7 +97,12 @@ fn probe(path: &Path, covers: &Path, ctx: &mut OpenContext) -> Result<Probe, Doc
     let cover = covers.join(format!("{id}.jpg"));
     if !cover.exists() {
         match doc.cover(COVER_WIDTH, COVER_HEIGHT) {
-            Ok(bitmap) => write_cover(&cover, &bitmap)?,
+            // A book without its cover is still a book (full disk, for example).
+            Ok(bitmap) => {
+                if let Err(err) = write_cover(&cover, &bitmap) {
+                    log::warn!("cannot save a cover: {err}");
+                }
+            }
             Err(err) => log::debug!("no cover: {err}"),
         }
     }

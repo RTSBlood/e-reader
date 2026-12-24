@@ -6,11 +6,12 @@ pub mod layout;
 pub mod package;
 mod render;
 
+use super::images;
 use super::{
     Bitmap, Capabilities, DocError, DocInfo, Document, Format, LayoutParams, OutlineItem,
     RenderRequest, SearchHit,
 };
-use crate::cache::LruCache;
+use crate::cache::{LruCache, budgets};
 use crate::geometry::{PageSize, RectNorm};
 use crate::view::{Anchor, ReflowMap};
 use html::{BlockKind, Chapter};
@@ -19,7 +20,7 @@ use package::Package;
 use render::Canvas;
 use std::cell::RefCell;
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
@@ -27,6 +28,11 @@ use zip::ZipArchive;
 
 /// Layout caches kept on disk.
 const KEEP_LAYOUTS: usize = 20;
+/// To raise with any change of the parsing, the typesetting or the
+/// pagination: a page saved by another version would show the wrong lines.
+const LAYOUT_VERSION: u32 = 2;
+/// Memory taken by a typeset character, roughly.
+const TYPESET_BYTES: usize = 360;
 /// Characters of context on each side of a search hit.
 const EXCERPT: usize = 40;
 
@@ -69,20 +75,30 @@ struct Pending {
     lengths: Vec<u32>,
 }
 
+/// An image at its displayed size: path, width and height. Its pixels are
+/// kept as `None` when it cannot be read.
+type ImageKey = (String, u32, u32);
+
 pub struct EpubDoc {
     zip: ZipArchive<BufReader<File>>,
+    path: PathBuf,
     package: Package,
     info: DocInfo,
     id: String,
     layouts: PathBuf,
     params: Option<LayoutParams>,
     pages: Vec<PageMap>,
-    /// Characters of each chapter.
-    lengths: Vec<u32>,
+    /// Positions of the pages.
+    map: ReflowMap,
     pending: Option<Pending>,
+    /// A chapter could not be read since the book was opened.
+    unreadable: bool,
     chapters: LruCache<usize, Rc<Chapter>>,
-    /// Typeset blocks of the chapter drawn last.
-    shaped: Option<(usize, Vec<Option<Shaped>>)>,
+    /// Typeset blocks, by chapter and block.
+    shaped: LruCache<(usize, usize), Rc<Shaped>>,
+    images: LruCache<ImageKey, Option<Rc<Vec<u8>>>>,
+    resizer: fast_image_resize::Resizer,
+    outline: Option<Vec<OutlineItem>>,
     swash: cosmic_text::SwashCache,
 }
 
@@ -102,35 +118,49 @@ pub fn open_epub(path: &Path, cache_dir: &Path) -> Result<EpubDoc, DocError> {
     };
     Ok(EpubDoc {
         zip,
+        path: path.to_path_buf(),
         info,
         id: crate::fingerprint::file_id(path)?,
         layouts: cache_dir.join("layout"),
-        lengths: vec![0; package.spine.len()],
+        map: ReflowMap {
+            lengths: vec![0; package.spine.len()],
+            ..Default::default()
+        },
         package,
         params: None,
         pages: Vec::new(),
         pending: None,
+        unreadable: false,
         chapters: LruCache::new(2),
-        shaped: None,
+        shaped: LruCache::new(budgets::TYPESET),
+        images: LruCache::new(budgets::SOURCES),
+        resizer: fast_image_resize::Resizer::new(),
+        outline: None,
         swash: cosmic_text::SwashCache::new(),
     })
 }
 
 /// Natural size of an image of the book, from its header.
 fn image_size(zip: &mut ZipArchive<BufReader<File>>, path: &str) -> Option<(u32, u32)> {
-    let bytes = read_entry(zip, path)?;
-    image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()
+    let head = read_entry(zip, path, images::HEAD_BYTES as u64)?;
+    match images::header_size(&head) {
+        Ok(size) => Some(size),
+        Err(_) if head.len() >= images::HEAD_BYTES => {
+            images::header_size(&read_entry(zip, path, MAX_IMAGE)?).ok()
+        }
+        Err(_) => None,
+    }
 }
 
-fn read_entry(zip: &mut ZipArchive<BufReader<File>>, path: &str) -> Option<Vec<u8>> {
-    const MAX: u64 = 64 * 1024 * 1024;
-    let entry = zip.by_name(path).ok()?;
+/// Largest image file read.
+const MAX_IMAGE: u64 = 64 * 1024 * 1024;
+
+/// At most `max` bytes of an entry, whose name may have the wrong case.
+fn read_entry(zip: &mut ZipArchive<BufReader<File>>, path: &str, max: u64) -> Option<Vec<u8>> {
+    let index = package::find_entry(zip, path)?;
+    let entry = zip.by_index(index).ok()?;
     let mut data = Vec::new();
-    entry.take(MAX).read_to_end(&mut data).ok()?;
+    entry.take(max).read_to_end(&mut data).ok()?;
     Some(data)
 }
 
@@ -140,12 +170,22 @@ impl EpubDoc {
             return chapter.clone();
         }
         let path = self.package.spine.get(section).cloned().unwrap_or_default();
-        let html = package::read_text(&mut self.zip, &path).unwrap_or_default();
-        let chapter = Rc::new(html::parse_chapter(&html, &path));
-        self.chapters.insert(section, chapter.clone(), 1);
-        chapter
+        match package::read_text(&mut self.zip, &path) {
+            Ok(html) => {
+                let chapter = Rc::new(html::parse_chapter(&html, &path));
+                self.chapters.insert(section, chapter.clone(), 1);
+                chapter
+            }
+            Err(err) => {
+                log::debug!("cannot read a chapter: {err}");
+                self.unreadable = true;
+                Rc::new(html::parse_chapter("", &path))
+            }
+        }
     }
 
+    /// Typesets a chapter to paginate it. Only the positions of the lines
+    /// are kept: the glyphs of a long chapter take hundreds of megabytes.
     fn typeset(&mut self, chapter: &Chapter, params: &LayoutParams) -> Vec<Shaped> {
         let zip = &mut self.zip;
         with_fonts(|fonts| {
@@ -153,14 +193,58 @@ impl EpubDoc {
             chapter
                 .blocks
                 .iter()
-                .map(|block| setter.shape(block, |path| image_size(zip, path)))
+                .map(|block| {
+                    let mut shaped = setter.shape(block, |path| image_size(zip, path));
+                    shaped.buffer = None;
+                    shaped.line_chars = Vec::new();
+                    shaped
+                })
                 .collect()
         })
     }
 
+    /// A typeset block of a chapter, from the cache if it was drawn lately.
+    fn shaped(
+        &mut self,
+        section: usize,
+        index: usize,
+        block: &html::Block,
+        params: &LayoutParams,
+    ) -> Rc<Shaped> {
+        if let Some(shaped) = self.shaped.get(&(section, index)) {
+            return shaped.clone();
+        }
+        let zip = &mut self.zip;
+        let shaped = Rc::new(with_fonts(|fonts| {
+            Typesetter { fonts, params }.shape(block, |path| image_size(zip, path))
+        }));
+        let chars: usize = block.spans.iter().map(|s| s.text.len()).sum();
+        self.shaped.insert(
+            (section, index),
+            shaped.clone(),
+            (chars + 1) * TYPESET_BYTES,
+        );
+        shaped
+    }
+
+    /// The pixels of an image at its displayed size. Every tile of a page
+    /// asks for them: decoding is much slower than drawing.
+    fn image(&mut self, path: &str, width: u32, height: u32) -> Option<Rc<Vec<u8>>> {
+        let key = (path.to_owned(), width, height);
+        if let Some(image) = self.images.get(&key) {
+            return image.clone();
+        }
+        let image = read_entry(&mut self.zip, path, MAX_IMAGE)
+            .and_then(|bytes| images::decode_scaled(&bytes, width, height, &mut self.resizer).ok())
+            .map(Rc::new);
+        let size = image.as_ref().map_or(0, |pixels| pixels.len());
+        self.images.insert(key, image.clone(), size);
+        image
+    }
+
     fn layout_file(&self, params: &LayoutParams) -> PathBuf {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in format!("{params:?}").bytes() {
+        for byte in format!("{LAYOUT_VERSION} {params:?}").bytes() {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
         }
         self.layouts.join(format!("{}-{hash:016x}.json", self.id))
@@ -168,7 +252,13 @@ impl EpubDoc {
 
     fn save_layout(&self) {
         let Some(params) = &self.params else { return };
-        let bytes = serde_json::to_vec(&(&self.pages, &self.lengths)).unwrap_or_default();
+        // A chapter missing because the storage went away is not missing for good.
+        if self.unreadable
+            && crate::fingerprint::file_id(&self.path).ok().as_deref() != Some(&self.id)
+        {
+            return;
+        }
+        let bytes = serde_json::to_vec(&(&self.pages, &self.map.lengths)).unwrap_or_default();
         if let Err(err) = crate::storage::write_atomic(&self.layout_file(params), &bytes) {
             log::warn!("cannot save a layout: {err}");
             return;
@@ -194,11 +284,26 @@ impl EpubDoc {
         }
     }
 
-    fn map(&self) -> ReflowMap {
-        ReflowMap {
-            starts: self.pages.iter().map(|p| (p.section, p.start)).collect(),
-            lengths: self.lengths.clone(),
-        }
+    /// Replaces the pages by a finished layout.
+    fn set_pages(&mut self, pages: Vec<PageMap>, lengths: Vec<u32>) {
+        let scroll = self.params.as_ref().is_some_and(|p| p.scroll);
+        self.map = ReflowMap {
+            starts: pages.iter().map(|p| (p.section, p.start)).collect(),
+            lengths,
+            stops: if scroll {
+                pages
+                    .iter()
+                    .map(|p| {
+                        let height = p.height.max(1.0);
+                        p.segments.iter().map(|s| (s.start, s.y / height)).collect()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        };
+        self.pages = pages;
+        self.pending = None;
     }
 }
 
@@ -218,11 +323,12 @@ impl Document for EpubDoc {
     }
 
     fn relayout(&mut self, params: &LayoutParams) -> Result<bool, DocError> {
-        if self.params.as_ref() == Some(params) && self.pending.is_none() {
+        if self.params.as_ref() == Some(params) {
+            // Done already, or in progress: `layout_step` goes on.
             return Ok(false);
         }
         self.params = Some(params.clone());
-        self.shaped = None;
+        self.shaped.clear();
         let cached = std::fs::read(self.layout_file(params))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<(Vec<PageMap>, Vec<u32>)>(&bytes).ok())
@@ -230,11 +336,7 @@ impl Document for EpubDoc {
                 !pages.is_empty() && lengths.len() == self.package.spine.len()
             });
         match cached {
-            Some((pages, lengths)) => {
-                self.pages = pages;
-                self.lengths = lengths;
-                self.pending = None;
-            }
+            Some((pages, lengths)) => self.set_pages(pages, lengths),
             None => {
                 self.pending = Some(Pending {
                     next: 0,
@@ -267,8 +369,7 @@ impl Document for EpubDoc {
                 return Some(done);
             }
         }
-        self.pages = pending.pages;
-        self.lengths = pending.lengths;
+        self.set_pages(pending.pages, pending.lengths);
         self.save_layout();
         None
     }
@@ -283,36 +384,20 @@ impl Document for EpubDoc {
         let scale = req.page_px.0 as f32 / params.width.max(1.0);
         let section = page.section as usize;
         let chapter = self.chapter(section);
-        if self.shaped.as_ref().is_none_or(|(s, _)| *s != section) {
-            self.shaped = Some((section, (0..chapter.blocks.len()).map(|_| None).collect()));
-        }
         let mut canvas = Canvas::new(req.rect, scale, req.filter);
+        // What the tile shows, in the units of the page. Glyphs can stick out of their line.
+        let overhang = 2.0 * params.font_size;
+        let tile_top = req.rect.y as f32 / scale - overhang;
+        let tile_bottom = req.rect.bottom() as f32 / scale + overhang;
         for segment in &page.segments {
+            if segment.y + segment.height < tile_top || segment.y > tile_bottom {
+                continue;
+            }
             let index = segment.block as usize;
             let Some(block) = chapter.blocks.get(index) else {
                 continue;
             };
-            let needs_shape = self
-                .shaped
-                .as_ref()
-                .is_some_and(|(_, list)| list.get(index).is_some_and(Option::is_none));
-            if needs_shape {
-                let zip = &mut self.zip;
-                let shaped = with_fonts(|fonts| {
-                    Typesetter {
-                        fonts,
-                        params: &params,
-                    }
-                    .shape(block, |path| image_size(zip, path))
-                });
-                if let Some((_, list)) = self.shaped.as_mut() {
-                    list[index] = Some(shaped);
-                }
-            }
-            let Some(Some(shaped)) = self.shaped.as_ref().and_then(|(_, list)| list.get(index))
-            else {
-                continue;
-            };
+            let shaped = self.shaped(section, index, block, &params);
             let x = params.margin + shaped.indent;
             match &block.kind {
                 BlockKind::Image { path } => {
@@ -321,13 +406,8 @@ impl Document for EpubDoc {
                         ((w * scale).round() as u32).max(1),
                         ((h * scale).round() as u32).max(1),
                     );
-                    let decoded = read_entry(&mut self.zip, path)
-                        .and_then(|bytes| image::load_from_memory(&bytes).ok());
-                    if let Some(img) = decoded {
-                        let resized = img
-                            .resize_exact(pw, ph, image::imageops::FilterType::Triangle)
-                            .into_rgba8();
-                        canvas.image(x, segment.y, pw, ph, resized.as_raw());
+                    if let Some(pixels) = self.image(path, pw, ph) {
+                        canvas.image(x, segment.y, pw, ph, &pixels);
                     }
                 }
                 BlockKind::Rule => {
@@ -346,7 +426,7 @@ impl Document for EpubDoc {
                         canvas.text(
                             fonts,
                             &mut self.swash,
-                            shaped,
+                            &shaped,
                             (x, segment.y),
                             first..first + count,
                         )
@@ -358,10 +438,14 @@ impl Document for EpubDoc {
     }
 
     fn page_starts(&self) -> Option<ReflowMap> {
-        Some(self.map())
+        Some(self.map.clone())
     }
 
     fn outline(&mut self) -> Result<Vec<OutlineItem>, DocError> {
+        // The anchors do not depend on the layout: read once per book.
+        if let Some(items) = &self.outline {
+            return Ok(items.clone());
+        }
         let toc = self.package.toc.clone();
         let mut items = Vec::new();
         for entry in toc {
@@ -386,6 +470,7 @@ impl Document for EpubDoc {
                 },
             });
         }
+        self.outline = Some(items.clone());
         Ok(items)
     }
 
@@ -395,27 +480,19 @@ impl Document for EpubDoc {
 
     fn search(&mut self, section: usize, query: &str) -> Result<Vec<SearchHit>, DocError> {
         let chapter = self.chapter(section);
-        let needle = query.trim().chars().count();
-        let mut hits = Vec::new();
-        let mut from = 0usize;
-        for (before, matched, after) in crate::document::find_in_text(&chapter.text, query, EXCERPT)
-        {
-            // The hit sits after its excerpt; find it again to know its offset.
-            let offset = find_offset(&chapter.text, &matched, from).unwrap_or(from);
-            from = offset + needle.max(1);
-            let page = self.map().page_of(section as u32, offset as u32);
-            hits.push(SearchHit {
-                page,
-                target: Anchor::Reflow {
-                    section: section as u32,
-                    offset: offset as u32,
-                },
-                before,
-                matched,
-                after,
-            });
-        }
-        Ok(hits)
+        Ok(crate::document::find_in_text(&chapter.text, query, EXCERPT)
+            .into_iter()
+            .map(|found| {
+                let (section, offset) = (section as u32, found.start as u32);
+                SearchHit {
+                    page: self.map.page_of(section, offset),
+                    target: Anchor::Reflow { section, offset },
+                    before: found.before,
+                    matched: found.matched,
+                    after: found.after,
+                }
+            })
+            .collect())
     }
 
     fn highlights(&mut self, _page: usize, _query: &str) -> Result<Vec<RectNorm>, DocError> {
@@ -423,15 +500,15 @@ impl Document for EpubDoc {
     }
 
     fn anchor_at(&self, page: usize, frac: f32) -> Anchor {
-        self.map().to_reflow(page, frac)
+        self.map.to_reflow(page, frac)
     }
 
     fn resolve(&self, anchor: &Anchor) -> (usize, f32) {
-        self.map().to_fixed(*anchor)
+        self.map.to_fixed(*anchor)
     }
 
     fn progress(&self, anchor: &Anchor) -> f32 {
-        self.map().progress(*anchor)
+        self.map.progress(*anchor)
     }
 
     fn cover(&mut self, max_width: u32, max_height: u32) -> Result<Bitmap, DocError> {
@@ -440,12 +517,18 @@ impl Document for EpubDoc {
             .cover
             .clone()
             .ok_or(DocError::corrupt("no cover"))?;
-        let bytes = read_entry(&mut self.zip, &path).ok_or(DocError::corrupt("no cover"))?;
+        let bytes = read_entry(&mut self.zip, &path, MAX_IMAGE)
+            .ok_or_else(|| DocError::corrupt("no cover"))?;
         let img = image::load_from_memory(&bytes).map_err(DocError::corrupt)?;
         let rgba = img.thumbnail(max_width, max_height).into_rgba8();
         let (width, height) = rgba.dimensions();
         let mut pixels = rgba.into_raw();
         for pixel in pixels.as_chunks_mut::<4>().0 {
+            // Over white paper.
+            let alpha = u16::from(pixel[3]);
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+            }
             pixel[3] = 255;
         }
         Ok(Bitmap {
@@ -454,16 +537,4 @@ impl Document for EpubDoc {
             pixels,
         })
     }
-}
-
-/// Char offset of the first case-insensitive match of `matched` from char `from`.
-fn find_offset(text: &str, matched: &str, from: usize) -> Option<usize> {
-    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
-    let chars: Vec<char> = text.chars().map(fold).collect();
-    let needle: Vec<char> = matched.chars().map(fold).collect();
-    if needle.is_empty() {
-        return None;
-    }
-    (from..chars.len().saturating_sub(needle.len() - 1))
-        .find(|&i| chars[i..i + needle.len()] == needle[..])
 }

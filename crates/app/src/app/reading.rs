@@ -6,7 +6,7 @@ use crate::reader::{BookState, PageTone, Reaction, nav_key};
 use crate::{AppWindow, Notice, Panel, ReaderUi, Screen, Theme, ThemeKind};
 use e_reader_core::document::ErrorCode;
 use e_reader_core::library;
-use e_reader_core::worker::WorkerEvent;
+use e_reader_core::worker::{Priority, WorkerEvent};
 use slint::ComponentHandle;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -152,7 +152,7 @@ impl App {
             self.open_book_id(&id);
             return;
         }
-        self.probe(path.clone());
+        self.probe(path.clone(), Priority::Background);
         *self.reading.borrow_mut() = None;
         *self.pending_open.borrow_mut() = Some(path.clone());
         self.reader
@@ -325,13 +325,7 @@ impl App {
             WorkerEvent::LayoutProgress { epoch, done } => {
                 self.reader.borrow_mut().layout_progress(epoch, done)
             }
-            WorkerEvent::LayoutReady {
-                epoch,
-                sizes,
-                starts,
-                lengths,
-            } => {
-                let map = e_reader_core::view::ReflowMap { starts, lengths };
+            WorkerEvent::LayoutReady { epoch, sizes, map } => {
                 self.reader
                     .borrow_mut()
                     .layout_ready(epoch, sizes, map, &settings, tone);

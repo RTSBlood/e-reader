@@ -43,6 +43,10 @@ pub struct ReflowMap {
     pub starts: Vec<(u32, u32)>,
     /// Characters of each chapter.
     pub lengths: Vec<u32>,
+    /// Scroll mode, where a page is a whole chapter: for each page, the
+    /// first character of its blocks and the fraction of its height where
+    /// they start. Characters alone would not tell: a picture takes none.
+    pub stops: Vec<Vec<(u32, f32)>>,
 }
 
 impl ReflowMap {
@@ -67,18 +71,35 @@ impl ReflowMap {
         }
     }
 
+    /// The part of the page around a position, as (first character, top) and
+    /// (last character, bottom): between two blocks of a chapter when they
+    /// are known, the whole page otherwise.
+    fn span(&self, page: usize, before: impl Fn(&(u32, f32)) -> bool) -> [(u32, f32); 2] {
+        let end = (self.page_end(page), 1.0);
+        match self.stops.get(page) {
+            Some(stops) if !stops.is_empty() => {
+                let next = stops.partition_point(before).max(1);
+                [stops[next - 1], stops.get(next).copied().unwrap_or(end)]
+            }
+            _ => [(self.starts[page].1, 0.0), end],
+        }
+    }
+
     /// Reflow position at fraction `frac` of the page.
     pub fn to_reflow(&self, page: usize, frac: f32) -> Anchor {
-        let Some(&(section, start)) = self.starts.get(page) else {
+        let Some(&(section, _)) = self.starts.get(page) else {
             return Anchor::Reflow {
                 section: 0,
                 offset: 0,
             };
         };
-        let span = self.page_end(page).saturating_sub(start) as f32;
+        let frac = frac.clamp(0.0, 1.0);
+        let [(first, top), (last, bottom)] = self.span(page, |stop| stop.1 <= frac);
+        let within = ((frac - top) / (bottom - top).max(f32::EPSILON)).clamp(0.0, 1.0);
+        let chars = f64::from(last.saturating_sub(first));
         Anchor::Reflow {
             section,
-            offset: start + (span * frac.clamp(0.0, 1.0)) as u32,
+            offset: first + (chars * f64::from(within)) as u32,
         }
     }
 
@@ -87,12 +108,10 @@ impl ReflowMap {
         match anchor {
             Anchor::Reflow { section, offset } if !self.starts.is_empty() => {
                 let page = self.page_of(section, offset);
-                let start = self.starts[page].1;
-                let span = self.page_end(page).saturating_sub(start).max(1) as f32;
-                (
-                    page,
-                    (offset.saturating_sub(start) as f32 / span).clamp(0.0, 1.0),
-                )
+                let [(first, top), (last, bottom)] = self.span(page, |stop| stop.0 <= offset);
+                let chars = last.saturating_sub(first).max(1) as f32;
+                let within = (offset.saturating_sub(first) as f32 / chars).clamp(0.0, 1.0);
+                (page, (top + (bottom - top) * within).clamp(0.0, 1.0))
             }
             Anchor::Fixed { page, frac } => (page as usize, frac),
             Anchor::Reflow { .. } => (0, 0.0),
@@ -144,6 +163,7 @@ mod tests {
         let map = ReflowMap {
             starts: vec![(0, 0), (0, 100), (1, 0), (1, 50)],
             lengths: vec![150, 80],
+            stops: Vec::new(),
         };
         assert_eq!(map.page_of(0, 99), 0);
         assert_eq!(map.page_of(0, 100), 1);
@@ -177,6 +197,27 @@ mod tests {
                 .abs()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn follows_the_blocks_of_a_scrolled_chapter() {
+        // A chapter that opens with a picture over 60 % of its height.
+        let map = ReflowMap {
+            starts: vec![(0, 0)],
+            lengths: vec![1000],
+            stops: vec![vec![(0, 0.0), (1, 0.6), (501, 0.8)]],
+        };
+        let at = |offset| Anchor::Reflow { section: 0, offset };
+        for (offset, frac) in [(0, 0.0), (1, 0.6), (251, 0.7), (501, 0.8), (1000, 1.0)] {
+            let (page, got) = map.to_fixed(at(offset));
+            assert_eq!(page, 0);
+            assert!((got - frac).abs() < 1e-5, "{offset}: {got}");
+            let Anchor::Reflow { offset: back, .. } = map.to_reflow(0, got) else {
+                panic!()
+            };
+            assert!(back.abs_diff(offset) <= 1, "{offset} came back as {back}");
+        }
+        assert_eq!(map.to_reflow(0, 0.3), at(0));
     }
 
     #[test]

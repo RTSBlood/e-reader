@@ -20,7 +20,9 @@ const MAX_SIDE: u32 = 30_000;
 const MAX_PIXELS: u64 = 120_000_000;
 const MAX_DECODER_ALLOC: u64 = 1024 * 1024 * 1024;
 /// Bytes read to find the size of an image without decoding it.
-const HEAD_BYTES: usize = 512 * 1024;
+pub(crate) const HEAD_BYTES: usize = 512 * 1024;
+/// Pages tried to open a book whose first pages are unreadable.
+const FIRST_TRIES: usize = 32;
 
 pub fn is_image_name(name: &str) -> bool {
     name.rsplit_once('.')
@@ -40,7 +42,7 @@ pub trait PageSource {
 }
 
 /// A decoded image in its native pixel format (RGB for a JPEG, and so on).
-struct Decoded {
+pub(crate) struct Decoded {
     width: u32,
     height: u32,
     pixel_type: PixelType,
@@ -61,16 +63,17 @@ impl<S: PageSource> ImageBook<S> {
         if source.is_empty() {
             return Err(DocError::corrupt("no image"));
         }
-        // The first page gives the estimate for all the others.
-        let first = measure(&mut source, 0)?;
+        // The first readable page gives the estimate for all the others.
+        let (readable, size) = first_size(&mut source)?;
         let mut sizes = vec![
             PageSize {
                 exact: false,
-                ..first
+                ..size
             };
             count
         ];
-        sizes[0] = first;
+        // The unreadable pages before it keep the estimate.
+        sizes[..=readable].fill(size);
         let info = DocInfo {
             format,
             title,
@@ -96,11 +99,26 @@ impl<S: PageSource> ImageBook<S> {
             return Ok(image.clone());
         }
         let bytes = self.source.read(page)?;
+        // The size of the page is left to `measure_pages`, which reports it.
         let image = Arc::new(decode(&bytes)?);
-        self.sizes[page] = PageSize::new(image.width as f32, image.height as f32, true);
         self.decoded.insert(page, image.clone(), image.data.len());
         Ok(image)
     }
+}
+
+/// The first page that can be measured, and its size. The error is the one of
+/// the first page when none of the first [`FIRST_TRIES`] is readable.
+fn first_size(source: &mut impl PageSource) -> Result<(usize, PageSize), DocError> {
+    let mut error = None;
+    for index in 0..source.len().min(FIRST_TRIES) {
+        match measure(source, index) {
+            Ok(size) => return Ok((index, size)),
+            Err(err) => {
+                error.get_or_insert(err);
+            }
+        }
+    }
+    Err(error.unwrap_or_else(|| DocError::corrupt("no image")))
 }
 
 /// Reads the size of a page from the start of its file, then from all of it.
@@ -143,7 +161,7 @@ fn swaps_sides(orientation: Orientation) -> bool {
 }
 
 /// Displayed size (after EXIF orientation) read from the header only.
-fn header_size(bytes: &[u8]) -> Result<(u32, u32), DocError> {
+pub(crate) fn header_size(bytes: &[u8]) -> Result<(u32, u32), DocError> {
     let mut decoder = reader(bytes)?.into_decoder().map_err(image_error)?;
     let (w, h) = decoder.dimensions();
     check_size(w, h)?;
@@ -187,6 +205,39 @@ fn decode(bytes: &[u8]) -> Result<Decoded, DocError> {
         height,
         pixel_type,
         data,
+    })
+}
+
+/// Decodes an image and stretches it to `width` x `height`, as RGBA with its
+/// transparency.
+pub(crate) fn decode_scaled(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    resizer: &mut Resizer,
+) -> Result<Vec<u8>, DocError> {
+    let image = decode(bytes)?;
+    let src = ImageRef::new(image.width, image.height, &image.data, image.pixel_type)
+        .map_err(DocError::corrupt)?;
+    let mut dst = Image::new(width, height, image.pixel_type);
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(if width < image.width {
+        FilterType::Lanczos3
+    } else {
+        FilterType::Bilinear
+    }));
+    resizer
+        .resize(&src, &mut dst, &options)
+        .map_err(DocError::corrupt)?;
+    let data = dst.buffer();
+    Ok(match image.pixel_type {
+        PixelType::U8x2 => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&[l, a]| [l, l, l, a])
+            .collect(),
+        PixelType::U8x4 => data.to_vec(),
+        opaque => to_rgba(opaque, data),
     })
 }
 

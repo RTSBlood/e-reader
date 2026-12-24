@@ -1,5 +1,7 @@
 //! EPUB books: pagination invariants, stable anchors, search, rendering.
 
+mod common;
+
 use e_reader_core::document::{self, Document, LayoutParams, OpenContext, RenderRequest};
 use e_reader_core::filters::PageFilter;
 use e_reader_core::geometry::RectPx;
@@ -45,7 +47,9 @@ fn paginates_every_chapter_on_new_pages() {
     assert_eq!(doc.info().title.as_deref(), Some("Demo book"));
     assert_eq!(doc.section_count(), 12);
     layout(doc.as_mut(), &params(18.0, false));
-    let e_reader_core::view::ReflowMap { starts, lengths } = doc.page_starts().unwrap();
+    let e_reader_core::view::ReflowMap {
+        starts, lengths, ..
+    } = doc.page_starts().unwrap();
     assert!(doc.page_count() > 24, "{} pages", doc.page_count());
     assert_eq!(starts.len(), doc.page_count());
     // Chapters in order, each starting at its first character on a new page.
@@ -226,6 +230,161 @@ fn searches_outlines_and_renders() {
     }
     let cover = doc.cover(300, 450).unwrap();
     assert_eq!((cover.width, cover.height), (300, 450));
+}
+
+/// Opens an EPUB made of `chapters` (XHTML bodies) and paginates it.
+fn book_of(
+    dir: &std::path::Path,
+    chapters: &[&str],
+    files: &[(&str, &[u8])],
+    params: &LayoutParams,
+) -> Box<dyn Document> {
+    let path = dir.join("made.epub");
+    testkit::write_epub_of(&path, chapters, files).unwrap();
+    let mut ctx = OpenContext::new(Vec::new(), dir.join("cache"));
+    let mut doc = document::open(&path, &mut ctx, None).unwrap();
+    layout(doc.as_mut(), params);
+    doc
+}
+
+/// A page drawn at one pixel per unit.
+fn draw(doc: &mut dyn Document, page: usize) -> document::Bitmap {
+    let size = doc.page_size(page);
+    let (w, h) = (size.width as u32, size.height.round() as u32);
+    doc.render(&RenderRequest {
+        page,
+        page_px: (w, h),
+        rect: RectPx::new(0, 0, w, h),
+        filter: PageFilter::None,
+    })
+    .unwrap()
+}
+
+fn dark(page: &document::Bitmap, x: u32, y: u32) -> bool {
+    page.pixels[((y * page.width + x) * 4) as usize] < 128
+}
+
+#[test]
+fn a_search_goes_to_the_match_whatever_the_spaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = format!(
+        "<p>Il ne savait pas\u{a0}! {}</p><p>Pourquoi pas\u{a0}? Parce\u{202f}que</p>",
+        "mot ".repeat(3000)
+    );
+    let mut doc = book_of(dir.path(), &["<p>a</p>", &text], &[], &params(18.0, false));
+    let hits = doc.search(1, "pas ?").unwrap();
+    assert_eq!(hits.len(), 1);
+    let Anchor::Reflow { section, offset } = hits[0].target else {
+        panic!()
+    };
+    assert_eq!(section, 1);
+    assert!(offset > 12_000, "{offset}");
+    assert_eq!(hits[0].page, doc.page_count() - 1);
+    // The same word twice: each hit has its own place.
+    let offsets: Vec<_> = doc
+        .search(1, "pas")
+        .unwrap()
+        .iter()
+        .map(|h| h.page)
+        .collect();
+    assert_eq!(offsets, [1, doc.page_count() - 1]);
+}
+
+#[test]
+fn a_word_wider_than_the_page_is_broken() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = format!(
+        "<h1>Avertissementsanscoupure</h1><p>{}</p><ul><li>{}</li></ul>",
+        "m".repeat(200),
+        "w".repeat(200)
+    );
+    let mut doc = book_of(dir.path(), &[&text], &[], &params(32.0, false));
+    let page = draw(doc.as_mut(), 0);
+    let margin = 24;
+    for y in 0..page.height {
+        for x in page.width - margin + 2..page.width {
+            assert!(!dark(&page, x, y), "ink in the margin at {x},{y}");
+        }
+    }
+}
+
+#[test]
+fn jumps_follow_the_layout_in_scroll_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut picture = Vec::new();
+    image::RgbImage::from_pixel(300, 500, image::Rgb([250, 250, 250]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut picture),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    // The case of the name is wrong, as in some books.
+    let text = format!(
+        "{}<h1>MMMM</h1>{}",
+        r#"<img src="Picture.png"/>"#.repeat(4),
+        "<p>Some text after the title.</p>".repeat(30)
+    );
+    let mut doc = book_of(
+        dir.path(),
+        &[&text],
+        &[("picture.PNG", &picture)],
+        &params(18.0, true),
+    );
+    let page = draw(doc.as_mut(), 0);
+    let first_ink = (0..page.height)
+        .find(|&y| (0..page.width).any(|x| dark(&page, x, y)))
+        .unwrap();
+    assert!(first_ink > 2000, "the pictures are missing: {first_ink}");
+    let hit = doc.search(0, "MMMM").unwrap().remove(0);
+    let (_, frac) = doc.resolve(&hit.target);
+    let y = frac * page.height as f32;
+    assert!(
+        (first_ink as f32 - y) > 0.0 && (first_ink as f32 - y) < 40.0,
+        "the title is at {first_ink}, the jump goes to {y}"
+    );
+    let Anchor::Reflow { offset, .. } = doc.anchor_at(0, frac) else {
+        panic!()
+    };
+    let Anchor::Reflow { offset: wanted, .. } = hit.target else {
+        panic!()
+    };
+    assert!(offset.abs_diff(wanted) <= 1);
+}
+
+#[test]
+fn tiles_of_a_long_chapter_match_the_whole_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = open(dir.path());
+    layout(doc.as_mut(), &params(18.0, true));
+    let whole = draw(doc.as_mut(), 1);
+    let (w, h) = (whole.width, whole.height);
+    for top in (0..h).step_by(377) {
+        let rect = RectPx::new(0, top, w, 377.min(h - top));
+        let tile = doc
+            .render(&RenderRequest {
+                page: 1,
+                page_px: (w, h),
+                rect,
+                filter: PageFilter::None,
+            })
+            .unwrap();
+        common::assert_same_region(&whole, &tile, rect, 0);
+    }
+}
+
+#[test]
+fn a_layout_is_saved_and_asked_for_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("made.epub");
+    testkit::write_epub_of(&path, &["<p>one</p>"], &[]).unwrap();
+    let saved = || std::fs::read_dir(dir.path().join("cache/layout")).map_or(0, |d| d.count());
+    let mut ctx = OpenContext::new(Vec::new(), dir.path().join("cache"));
+    let mut doc = document::open(&path, &mut ctx, None).unwrap();
+    layout(doc.as_mut(), &params(18.0, false));
+    assert_eq!(saved(), 1);
+    // Asking again for the same layout keeps the pages.
+    assert!(!doc.relayout(&params(18.0, false)).unwrap());
+    assert_eq!(doc.page_count(), 1);
 }
 
 /// Run with `cargo test --release -- --ignored` to measure the speed of pagination.

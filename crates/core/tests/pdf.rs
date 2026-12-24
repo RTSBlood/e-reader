@@ -27,6 +27,8 @@ fn pdf_documents() {
     assert!(doc.outline().unwrap().is_empty());
     passwords(&mut ctx, dir.path());
     broken_files(&mut ctx, dir.path());
+    search_on_unusual_pages(&mut ctx, dir.path());
+    circular_bookmarks(&mut ctx, dir.path());
 }
 
 fn page_sizes(doc: &dyn Document) {
@@ -141,4 +143,78 @@ fn broken_files(ctx: &mut OpenContext, dir: &std::path::Path) {
     }
     let missing = document::open(&dir.join("missing.pdf"), ctx, None);
     assert!(matches!(missing, Err(DocError::NotFound)));
+}
+
+/// Where the ink of the page is, as fractions: left, top, right, bottom.
+fn ink_bounds(doc: &mut dyn Document) -> [f32; 4] {
+    let size = doc.page_size(0);
+    let (w, h) = (1000, (1000.0 * size.height / size.width) as u32);
+    let page = render(doc, 0, (w, h), RectPx::new(0, 0, w, h), PageFilter::None);
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            if page.pixels[((y * w + x) * 4) as usize] < 128 {
+                (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+            }
+        }
+    }
+    [
+        x0 as f32 / w as f32,
+        y0 as f32 / h as f32,
+        x1 as f32 / w as f32,
+        y1 as f32 / h as f32,
+    ]
+}
+
+/// Rotated, cropped and shifted pages: the word is found and highlighted
+/// where it is drawn.
+fn search_on_unusual_pages(ctx: &mut OpenContext, dir: &std::path::Path) {
+    let plain = "/MediaBox [0 0 612 792]";
+    for (name, page, x, y) in [
+        ("plain", plain.to_string(), 100, 700),
+        ("rotated", format!("{plain} /Rotate 90"), 100, 700),
+        ("upside-down", format!("{plain} /Rotate 180"), 100, 700),
+        (
+            "cropped",
+            format!("{plain} /CropBox [50 400 562 792]"),
+            100,
+            700,
+        ),
+        (
+            "shifted",
+            "/MediaBox [1000 1000 1612 1792]".into(),
+            1100,
+            1700,
+        ),
+    ] {
+        let path = dir.join(format!("{name}.pdf"));
+        testkit::write_text_pdf(&path, &page, (x, y), "needle", &[]).unwrap();
+        let mut doc = document::open(&path, ctx, None).unwrap();
+        let ink = ink_bounds(doc.as_mut());
+        // A trailing space, as phone keyboards add, changes nothing.
+        let hits = doc.search(0, "Needle ").unwrap();
+        assert_eq!(hits.len(), 1, "{name}");
+        let rects = doc.highlights(0, "Needle ").unwrap();
+        assert_eq!(rects.len(), 1, "{name}");
+        let r = rects[0];
+        for (got, wanted) in [r.x0, r.y0, r.x1, r.y1].into_iter().zip(ink) {
+            assert!((got - wanted).abs() < 0.02, "{name}: {r:?}, ink {ink:?}");
+        }
+        let e_reader_core::view::Anchor::Fixed { frac, .. } = hits[0].target else {
+            panic!("{:?}", hits[0].target)
+        };
+        assert!((frac - ink[1]).abs() < 0.02, "{name}: {frac}, ink {ink:?}");
+    }
+}
+
+fn circular_bookmarks(ctx: &mut OpenContext, dir: &std::path::Path) {
+    let path = dir.join("circular.pdf");
+    let bookmarks = [
+        "<< /Type /Outlines /First 7 0 R /Last 8 0 R /Count 2 >>",
+        "<< /Title (a) /Parent 6 0 R /Next 8 0 R >>",
+        "<< /Title (b) /Parent 6 0 R /Next 7 0 R /Prev 7 0 R /First 7 0 R >>",
+    ];
+    testkit::write_text_pdf(&path, "/MediaBox [0 0 612 792]", (9, 9), "x", &bookmarks).unwrap();
+    let mut doc = document::open(&path, ctx, None).unwrap();
+    assert!(doc.outline().unwrap().is_empty());
 }

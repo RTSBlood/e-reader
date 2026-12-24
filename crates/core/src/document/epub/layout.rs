@@ -90,6 +90,10 @@ pub struct Segment {
     pub lines: u32,
     /// Top of the block (not of its first shown line) on the page.
     pub y: f32,
+    /// Bottom of the last shown line, from the top of the block.
+    pub height: f32,
+    /// First character shown (in the chapter).
+    pub start: u32,
 }
 
 /// One page: its chapter, the character it starts at, what it shows.
@@ -217,11 +221,8 @@ impl Typesetter<'_> {
         let line_height = size * p.line_height;
         let mut buffer = Buffer::new(self.fonts, Metrics::new(size, line_height));
         let mut borrowed = buffer.borrow_with(self.fonts);
-        borrowed.set_wrap(if block.kind == BlockKind::Preformatted {
-            Wrap::WordOrGlyph
-        } else {
-            Wrap::Word
-        });
+        // Breaks between words, and inside a word only when it is wider than the page.
+        borrowed.set_wrap(Wrap::WordOrGlyph);
         borrowed.set_size(Some(width), None);
         let base = if block.kind == BlockKind::Preformatted {
             Family::Monospace
@@ -318,24 +319,26 @@ pub fn paginate(
         segments: Vec::new(),
     };
     let mut y = top;
-    let push_line =
-        |page: &mut PageMap, block: usize, line: usize, line_top: f32, y: f32| match page
-            .segments
-            .last_mut()
-        {
+    let push_line = |page: &mut PageMap, block: usize, line: usize, y: f32| {
+        let (line_top, height, start) = shaped[block].lines[line];
+        match page.segments.last_mut() {
             Some(segment)
                 if segment.block as usize == block
                     && (segment.first_line + segment.lines) as usize == line =>
             {
                 segment.lines += 1;
+                segment.height = line_top + height;
             }
             _ => page.segments.push(Segment {
                 block: block as u32,
                 first_line: line as u32,
                 lines: 1,
                 y: y - line_top,
+                height: line_top + height,
+                start: start as u32,
             }),
-        };
+        }
+    };
     for (index, shape) in shaped.iter().enumerate() {
         if !page.segments.is_empty() {
             y += shape.space_before;
@@ -374,7 +377,7 @@ pub fn paginate(
                 y = top;
             }
         }
-        for (line, &(line_top, height, _)) in shape.lines.iter().enumerate() {
+        for (line, &(_, height, _)) in shape.lines.iter().enumerate() {
             if !params.scroll && !page.segments.is_empty() && y + height > bottom {
                 pages.push(std::mem::replace(
                     &mut page,
@@ -387,7 +390,7 @@ pub fn paginate(
                 ));
                 y = top;
             }
-            push_line(&mut page, index, line, line_top, y);
+            push_line(&mut page, index, line, y);
             y += height;
         }
         y += shape.space_after;
@@ -397,16 +400,7 @@ pub fn paginate(
     }
     pages.push(page);
     for page in &mut pages {
-        page.start = page
-            .segments
-            .first()
-            .and_then(|s| {
-                shaped
-                    .get(s.block as usize)?
-                    .lines
-                    .get(s.first_line as usize)
-            })
-            .map_or(0, |l| l.2 as u32);
+        page.start = page.segments.first().map_or(0, |s| s.start);
     }
     pages
 }

@@ -78,6 +78,55 @@ fn cbz_sorts_pages_and_ignores_other_entries() {
 }
 
 #[test]
+fn an_unreadable_first_page_does_not_refuse_the_book() {
+    let dir = tempfile::tempdir().unwrap();
+    let book = dir.path().join("book");
+    std::fs::create_dir(&book).unwrap();
+    std::fs::write(book.join("1.jpg"), b"").unwrap();
+    GrayImage::new(40_000, 1).save(book.join("2.png")).unwrap();
+    for name in ["3.png", "4.png"] {
+        RgbImage::from_pixel(20, 30, Rgb([200, 10, 10]))
+            .save(book.join(name))
+            .unwrap();
+    }
+    let mut doc = document::open(&book, &mut context(dir.path()), None).unwrap();
+    assert_eq!(doc.page_count(), 4);
+    assert_eq!(
+        (doc.page_size(0).width, doc.page_size(0).height),
+        (20.0, 30.0)
+    );
+    let request = |page| RenderRequest {
+        page,
+        page_px: (20, 30),
+        rect: RectPx::new(0, 0, 20, 30),
+        filter: PageFilter::None,
+    };
+    assert!(doc.render(&request(0)).is_err());
+    assert!(matches!(doc.render(&request(1)), Err(DocError::TooLarge)));
+    assert!(doc.render(&request(2)).is_ok());
+    // The cover is the first page that can be drawn.
+    assert_eq!(doc.cover(20, 30).unwrap().pixels[..3], [200, 10, 10]);
+}
+
+#[test]
+fn a_page_drawn_before_it_is_measured_still_reports_its_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let book = dir.path().join("book");
+    std::fs::create_dir(&book).unwrap();
+    for n in 0..6u32 {
+        RgbImage::from_pixel(if n == 4 { 80 } else { 40 }, 60, Rgb([9, 9, 9]))
+            .save(book.join(format!("{n}.png")))
+            .unwrap();
+    }
+    let mut doc = document::open(&book, &mut context(dir.path()), None).unwrap();
+    full(doc.as_mut(), 4, 40, 60);
+    let measured = doc.measure_pages(4, 16);
+    assert_eq!(measured[0].0, 4);
+    assert_eq!(measured[0].1.width, 80.0);
+    assert_eq!(measured.len(), 5);
+}
+
+#[test]
 fn oversized_images_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let book = dir.path().join("big");
