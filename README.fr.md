@@ -134,7 +134,7 @@ pour les notices tierces : `cargo install cargo-about --locked --features cli`).
    ```sh
    cargo xtask fetch-pdfium --target android
    cargo xtask apk
-   adb install dist/e-reader-0.1.1-android-arm64-v8a-debug.apk
+   adb install dist/e-reader-0.1.2-android-arm64-v8a-debug.apk
    ```
 
 `cargo xtask apk --release` construit un APK signé ; voir
