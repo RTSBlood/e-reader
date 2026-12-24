@@ -470,7 +470,7 @@ impl App {
     /// Deletes a copy made by e-reader. A path may also be the user's own
     /// file, handed over without a copy: that one is never touched.
     pub(super) fn remove_import(&self, path: &Path) {
-        if path.starts_with(self.dirs.imports())
+        if self.dirs.is_import(path)
             && let Err(err) = std::fs::remove_file(path)
         {
             log::warn!("cannot delete a received copy: {err}");

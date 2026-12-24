@@ -11,7 +11,7 @@ pub use android::*;
 #[cfg(not(target_os = "android"))]
 pub use desktop::*;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Where e-reader keeps its files.
 #[derive(Debug, Clone)]
@@ -46,5 +46,32 @@ impl Dirs {
     /// Copies of the files received from other applications.
     pub fn imports(&self) -> PathBuf {
         self.cache.join("imports")
+    }
+
+    /// Whether `path` is one of these copies, which e-reader may delete: any
+    /// other file belongs to the user.
+    pub fn is_import(&self, path: &Path) -> bool {
+        path.parent() == Some(&self.imports())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_received_copies_may_be_deleted() {
+        let dirs = Dirs::under(PathBuf::from("/data/app"));
+        assert!(dirs.is_import(&dirs.imports().join("Book.pdf")));
+        for path in [
+            "/sdcard/Download/Book.pdf",
+            "/storage/emulated/0/imports/Book.pdf",
+            "/data/app/library.json",
+            "/data/app/cache/imports",
+            "/data/app/cache/imports/../../library.json",
+            "Book.pdf",
+        ] {
+            assert!(!dirs.is_import(Path::new(path)), "{path}");
+        }
     }
 }
