@@ -41,6 +41,9 @@ pub struct Placed {
     pub px: (u32, u32),
 }
 
+/// Space above a line shown on purpose, as a fraction of the view.
+const LINE_MARGIN: f64 = 0.1;
+
 /// Something the interface must react to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
@@ -277,11 +280,28 @@ impl ReaderView {
         self.clamp_position();
     }
 
+    /// Moves to a line of the document: a little below the top of the view
+    /// in scroll mode, at the top of its page otherwise.
+    pub fn show_line(&mut self, anchor: Anchor) {
+        if self.is_scroll() {
+            self.restore(anchor);
+            self.offset.1 -= LINE_MARGIN * self.vh();
+            self.clamp_position();
+        } else if let Anchor::Fixed { page, .. } = anchor {
+            self.goto(page as usize);
+        }
+    }
+
     /// Runs `change` and puts the reader back on the same position.
     fn anchored(&mut self, change: impl FnOnce(&mut Self)) {
         let anchor = self.anchor();
         // The point across the page at the center of the view, for a zoomed one.
-        let across = (self.left() + self.vw() / 2.0) / self.shown_width().max(1.0);
+        let width = self.shown_width();
+        let across = if width <= self.vw() {
+            0.5
+        } else {
+            (self.left() + self.vw() / 2.0) / width
+        };
         change(self);
         self.relayout();
         self.restore(anchor);
@@ -348,6 +368,12 @@ impl ReaderView {
             self.pan = pan;
         }
         self.clamp_position();
+        // The content may have become shorter than where the scrolling goes.
+        self.motion.clamp_target(if self.is_scroll() {
+            self.scroll_max()
+        } else {
+            self.pan_max()
+        });
     }
 
     pub fn set_config(&mut self, cfg: ViewConfig) {

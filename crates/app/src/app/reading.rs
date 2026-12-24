@@ -352,6 +352,7 @@ impl App {
                 self.reader.borrow_mut().request_tiles(&self.worker);
                 self.show_bookmarks();
                 self.show_outline();
+                self.resume_panel_work();
             }
             WorkerEvent::OpenFailed { epoch, error } => {
                 if matches!(

@@ -18,6 +18,16 @@ pub struct PageDisplay {
     pub tiles: Vec<(TileKey, RectF)>,
 }
 
+/// The tiles to render, in order.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WantedTiles {
+    /// Empty during a zoom gesture, which stretches the current tiles.
+    pub visible: Vec<TileKey>,
+    pub preload: Vec<TileKey>,
+    /// Memory of the tiles on screen, which the cache must hold.
+    pub shown_bytes: usize,
+}
+
 /// A page turn on screen.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TurnDisplay {
@@ -154,8 +164,17 @@ impl ReaderView {
     /// Tiles to render: visible ones center first, then the preload, nearest
     /// first and within the memory of the tile cache. Asking for more than it
     /// holds would render the same tiles over and over.
-    pub fn wanted_tiles(&self, now: Instant) -> (Vec<TileKey>, Vec<TileKey>) {
+    pub fn wanted_tiles(&self, now: Instant) -> WantedTiles {
         let display = self.display(now);
+        // Also those of the zoom before, stretched until the new ones come.
+        let shown_bytes = display
+            .main
+            .iter()
+            .chain(&display.under)
+            .flat_map(|p| &p.tiles)
+            .chain(&display.old)
+            .map(|(key, _)| key.bytes())
+            .sum();
         let mut visible: Vec<TileKey> = display
             .main
             .iter()
@@ -220,13 +239,17 @@ impl ReaderView {
         }
         preload.retain(|k| !visible.contains(k));
         dedup(&mut preload);
-        let mut left = PRELOAD_LIMIT.saturating_sub(visible.iter().map(TileKey::bytes).sum());
+        let mut left = PRELOAD_LIMIT.saturating_sub(shown_bytes);
         preload.retain(|k| {
             let fits = k.bytes() <= left;
             left = if fits { left - k.bytes() } else { 0 };
             fits
         });
-        (visible, preload)
+        WantedTiles {
+            visible,
+            preload,
+            shown_bytes,
+        }
     }
 }
 

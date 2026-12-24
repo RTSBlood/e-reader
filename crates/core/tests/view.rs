@@ -144,7 +144,8 @@ fn zoom_keeps_the_focal_point_and_tiles_cover_pages() {
         }
         assert!((area - rect.width * rect.height).abs() < 1e-6);
     }
-    let (visible, preload) = view.wanted_tiles(now);
+    let wanted = view.wanted_tiles(now);
+    let (visible, preload) = (wanted.visible, wanted.preload);
     assert!(!visible.is_empty() && !preload.is_empty());
     assert!(visible.iter().all(|k| !preload.contains(k)));
 }
@@ -484,7 +485,7 @@ fn an_empty_document_accepts_every_input() {
         }
         flick(&mut view, t0, (700.0, 2500.0), (300.0, -900.0));
         run(&mut view, t0, 500);
-        assert!(view.wanted_tiles(t0).0.is_empty());
+        assert!(view.wanted_tiles(t0).visible.is_empty());
     }
 }
 
@@ -499,7 +500,8 @@ fn preloading_fits_in_the_tile_cache() {
         let mut view = ReaderView::new(cfg.clone(), sizes.clone(), (3840, 2160), 1.0, 1);
         view.goto(3);
         view.set_zoom(zoom);
-        let (visible, preload) = view.wanted_tiles(Instant::now());
+        let wanted = view.wanted_tiles(Instant::now());
+        let (visible, preload) = (wanted.visible, wanted.preload);
         let bytes = |keys: &[e_reader_core::view::tiles::TileKey]| -> usize {
             keys.iter().map(|k| k.bytes()).sum()
         };
@@ -511,4 +513,71 @@ fn preloading_fits_in_the_tile_cache() {
             bytes(&preload) >> 20
         );
     }
+}
+
+#[test]
+fn a_smooth_scroll_ends_when_the_pages_turn_out_shorter() {
+    for mode in [ReadingMode::Scroll, ReadingMode::Paged] {
+        let mut cfg = config(mode);
+        cfg.fit = Fit::Width;
+        let tall = PageSize::new(800.0, 6000.0, false);
+        let mut view = ReaderView::new(cfg, vec![tall; 3], (1440, 3000), 3.75, 1);
+        let t0 = Instant::now();
+        for _ in 0..12 {
+            view.wheel(t0, 900.0, false, (0.0, 0.0));
+        }
+        let t = run(&mut view, t0, 48);
+        let sizes: Vec<_> = (0..3)
+            .map(|i| (i, PageSize::new(800.0, 2000.0, true)))
+            .collect();
+        view.update_sizes(&sizes);
+        run(&mut view, t, 3000);
+        assert!(!view.is_animating(), "{mode:?} never stops");
+    }
+}
+
+#[test]
+fn rotating_a_zoomed_page_keeps_its_middle() {
+    // A page narrower than the screen, in the middle of it.
+    let mut view = ReaderView::new(
+        config(ReadingMode::Paged),
+        vec![PageSize::new(595.0, 842.0, true)],
+        (3000, 1440),
+        3.75,
+        1,
+    );
+    view.set_zoom(2.0);
+    view.resize((1440, 3000), 3.75);
+    let placed = view.display(Instant::now()).main[0].placed.rect;
+    let middle = (720.0 - placed.x) / placed.width;
+    assert!((middle - 0.5).abs() < 0.01, "{middle}");
+}
+
+#[test]
+fn a_line_found_in_a_long_chapter_is_on_screen() {
+    // A whole chapter in one page, as in a scrolled EPUB.
+    for height in [5_000.0, 1_500_000.0] {
+        let size = PageSize::new(400.0, height, true);
+        let mut view = ReaderView::new(config(ReadingMode::Scroll), vec![size], (400, 750), 1.0, 1);
+        let line = Anchor::Fixed { page: 0, frac: 0.6 };
+        view.show_line(line);
+        let rect = view.display(Instant::now()).main[0].placed.rect;
+        let y = rect.y + 0.6 * rect.height;
+        assert!((40.0..200.0).contains(&y), "{height}: the line is at {y}");
+        assert_eq!(view.anchor(), line);
+    }
+}
+
+#[test]
+fn a_zoom_gesture_still_counts_the_tiles_on_screen() {
+    let mut view = phone(ReadingMode::Paged, 3);
+    let t0 = Instant::now();
+    view.set_zoom(3.0);
+    view.drop_old_tiles();
+    let still = view.wanted_tiles(t0);
+    view.pinch_start(t0, (700.0, 1500.0));
+    let gesture = view.wanted_tiles(t0);
+    assert!(gesture.visible.is_empty());
+    assert!(still.shown_bytes > 0);
+    assert_eq!(gesture.shown_bytes, still.shown_bytes);
 }

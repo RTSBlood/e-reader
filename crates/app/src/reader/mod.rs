@@ -196,6 +196,7 @@ impl Reader {
         self.with_ui(|ui| {
             ui.set_status(ReaderStatus::Loading);
             ui.set_open_progress(0.0);
+            ui.set_layout_progress(0.0);
             ui.set_title(title.into());
             ui.set_page(0);
             ui.set_page_count(0);
@@ -243,7 +244,11 @@ impl Reader {
         session.view = None;
         session.info = None;
         session.arrived.clear();
-        self.with_ui(|ui| ui.set_status(ReaderStatus::Loading));
+        self.with_ui(|ui| {
+            ui.set_status(ReaderStatus::Loading);
+            ui.set_open_progress(0.0);
+            ui.set_layout_progress(0.0);
+        });
     }
 
     pub fn epoch(&self) -> Option<u64> {
@@ -286,20 +291,12 @@ impl Reader {
             self.current_hit = Some((page as usize, frac));
         }
         if let Some(view) = self.view_mut() {
-            let anchor = match anchor {
-                // Shows the line a little below the top edge.
-                Anchor::Fixed { page, frac } if hit => Anchor::Fixed {
-                    page,
-                    frac: (frac - 0.05).max(0.0),
-                },
-                other => other,
-            };
-            if view.config().mode == ReadingMode::Paged {
-                if let Anchor::Fixed { page, .. } = anchor {
-                    view.goto(page as usize);
+            match anchor {
+                _ if hit => view.show_line(anchor),
+                Anchor::Fixed { page, .. } if view.config().mode == ReadingMode::Paged => {
+                    view.goto(page as usize)
                 }
-            } else {
-                view.restore(anchor);
+                _ => view.restore(anchor),
             }
         }
         self.remember_place(wanted);
@@ -326,7 +323,8 @@ impl Reader {
             // Still opening: the book is applied then.
             return;
         };
-        let moved = view.current_page() > 0;
+        let start = Anchor::Fixed { page: 0, frac: 0.0 };
+        let moved = view.anchor() != start;
         if !info.caps.reflowable {
             let mode = session.book.mode.unwrap_or(view.config().mode);
             session.mode_guessed &= session.book.mode.is_none();
@@ -336,7 +334,11 @@ impl Reader {
         if let Some(position) = position
             && !moved
         {
-            self.go_to(position, false);
+            let place = self.to_fixed(position);
+            if let Some(view) = self.view_mut() {
+                view.restore(place);
+            }
+            self.remember_place(position);
         }
         self.refresh(Instant::now());
     }
@@ -742,10 +744,10 @@ impl Reader {
         let Some(view) = session.view.as_ref() else {
             return;
         };
-        let (visible, preload) = view.wanted_tiles(Instant::now());
+        let wanted = view.wanted_tiles(Instant::now());
         // What is on screen always fits, even strongly zoomed: evicting a
         // visible tile would render it again without end.
-        let shown: usize = visible.iter().map(TileKey::bytes).sum();
+        let shown = wanted.shown_bytes;
         self.tiles.set_budget(budgets::TILES.max(shown + shown / 8));
         let missing = |keys: Vec<TileKey>| -> Vec<TileKey> {
             keys.into_iter()
@@ -756,7 +758,7 @@ impl Reader {
                 })
                 .collect()
         };
-        let wanted = (missing(visible), missing(preload));
+        let wanted = (missing(wanted.visible), missing(wanted.preload));
         if wanted != session.requested {
             worker.set_tiles(wanted.0.clone(), wanted.1.clone());
             session.requested = wanted;

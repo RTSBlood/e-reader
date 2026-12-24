@@ -294,10 +294,7 @@ impl App {
         match panel {
             Panel::Contents => {
                 self.show_bookmarks();
-                if let Some(epoch) = self.reader.borrow().epoch() {
-                    self.worker
-                        .submit(Priority::Interactive, Box::new(LoadOutline { epoch }));
-                }
+                self.load_outline();
             }
             Panel::Quick => self.show_quick_settings(),
             Panel::GoTo => ui.set_page_count(window.global::<ReaderUi>().get_page_count()),
@@ -417,6 +414,25 @@ impl App {
                     found: 0,
                 }),
             );
+        }
+    }
+
+    /// A new layout ended the work asked for by the panels, and changed the
+    /// numbers of the pages: asks again.
+    pub(super) fn resume_panel_work(self: &Rc<Self>) {
+        let query = self.search.borrow().query.clone();
+        if !query.trim().is_empty() {
+            self.search(query);
+        }
+        if self.panel() == Panel::Contents {
+            self.load_outline();
+        }
+    }
+
+    fn load_outline(&self) {
+        if let Some(epoch) = self.reader.borrow().epoch() {
+            self.worker
+                .submit(Priority::Interactive, Box::new(LoadOutline { epoch }));
         }
     }
 
